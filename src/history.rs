@@ -69,7 +69,13 @@ impl Journal {
     }
 
     pub fn event(&mut self, event: &Value) -> Result<()> {
-        self.write(&Record::Event { event })
+        // Replay needs the complete response. Keep terminal failures for diagnostics.
+        match event["type"].as_str() {
+            Some("response.completed" | "response.failed" | "response.incomplete" | "error") => {
+                self.write(&Record::Event { event })
+            }
+            _ => Ok(()),
+        }
     }
 
     pub fn tool(&mut self, item: &Value) -> Result<()> {
@@ -204,7 +210,7 @@ fn replay(path: &Path, input: &mut Input, images: &mut Images, stop: &AtomicBool
                 images.expand(&mut item)?;
                 input.push(&item)?;
             }
-            // Deltas and request metadata are retained on disk, not additional model messages.
+            // Ignore legacy deltas, request metadata and failed responses.
             _ => {}
         }
     }
@@ -223,6 +229,44 @@ mod tests {
     use crate::session::Session;
 
     #[test]
+    fn journal_only_saves_terminal_events() -> Result<()> {
+        let mut file = tempfile::tempfile()?;
+        let mut journal = Journal(file.try_clone()?);
+        for kind in [
+            "response.created",
+            "response.output_text.delta",
+            "response.refusal.delta",
+            "response.function_call_arguments.delta",
+            "response.output_text.done",
+            "response.output_item.done",
+        ] {
+            journal.event(&json!({"type":kind}))?;
+        }
+        assert_eq!(file.metadata()?.len(), 0);
+
+        let events = [
+            json!({"type":"response.completed","response":{"id":"resp_1","output":[{"type":"message"}],"usage":{"total_tokens":42}}}),
+            json!({"type":"response.failed","response":{"error":{"message":"failed"}}}),
+            json!({"type":"response.incomplete","response":{"status":"incomplete"}}),
+            json!({"type":"error","message":"error"}),
+        ];
+        for event in &events {
+            journal.event(event)?;
+        }
+        file.rewind()?;
+        let mut lines = BufReader::new(file).lines();
+        for event in events {
+            let line = lines.next().unwrap()?;
+            assert_eq!(
+                serde_json::from_str::<Value>(&line)?,
+                json!({"kind":"event","event":event})
+            );
+        }
+        assert!(lines.next().is_none());
+        Ok(())
+    }
+
+    #[test]
     fn no_history_cutoff_and_no_duplicate_stream_text() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let mut session = Session::new(tmp.path())?;
@@ -231,9 +275,10 @@ mod tests {
         let mut history = History::load(&path, &false.into())?;
         let reasoning = json!({"type":"reasoning","id":"rs","encrypted_content":"opaque","summary":[{"type":"summary_text","text":"summary"}]});
         let message = json!({"id":"m","phase":"final_answer","type":"message","role":"assistant","content":[{"type":"output_text","text":"response","annotations":[]}],"status":"completed"});
-        history
-            .journal
-            .event(&json!({"type":"response.output_text.delta","delta":"response"}))?;
+        // Older journals stored deltas alongside the complete response.
+        history.journal.write(&Record::Event {
+            event: json!({"type":"response.output_text.delta","delta":"response"}),
+        })?;
         history.journal.event(&json!({"type":"response.completed","response":{"output":[reasoning,message],"usage":{"total_tokens":42}}}))?;
         session.append(Kind::Assistant, "response".into())?;
         drop(history);

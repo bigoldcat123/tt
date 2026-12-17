@@ -235,12 +235,17 @@ mod tests {
     fn fragmented_stream() -> Result<()> {
         let mut stream = Stream::default();
         let mut text = String::new();
-        let data = "event: response.output_text.delta\r\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"你好\"}\r\n\r\ndata: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\"}]}}\n\n";
+        let data = "event: response.output_text.delta\r\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"你好\"}\r\n\r\n";
         for chunk in data.as_bytes().chunks(1) {
             stream.feed(chunk, &mut |s| text.push_str(s))?;
         }
         assert_eq!(text, "你好");
+        let completed = b"data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\"}]}}\n\n";
+        for chunk in completed.chunks(1) {
+            stream.feed(chunk, &mut |s| text.push_str(s))?;
+        }
         assert_eq!(stream.finish(&mut |_| {})?[0]["type"], "message");
+        assert_eq!(text, "你好");
         Ok(())
     }
 
