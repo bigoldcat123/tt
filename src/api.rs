@@ -1,7 +1,8 @@
+use crate::history::{Input, Journal};
 use anyhow::{Context, Result, bail, ensure};
 use curl::easy::{Easy, List};
-use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Value, json};
+use std::io::Read;
 use std::{
     env,
     sync::atomic::{AtomicBool, Ordering},
@@ -51,38 +52,20 @@ impl Config {
 
     pub fn request(
         &self,
-        input: &[Value],
-        image_bytes: usize,
+        input: &mut Input,
+        journal: &mut Journal,
         instructions: &str,
         stop: &AtomicBool,
         mut delta: impl FnMut(&str),
     ) -> Result<Vec<Value>> {
         self.validate()?;
-        #[derive(Serialize)]
-        struct Request<'a> {
-            model: &'a str,
-            stream: bool,
-            store: bool,
-            instructions: &'a str,
-            input: &'a [Value],
-            tools: Vec<Value>,
-        }
-        let mut body = Vec::with_capacity(image_bytes + 8192);
-        serde_json::to_writer(
-            &mut body,
-            &Request {
-                model: &self.model,
-                stream: true,
-                store: false,
-                instructions,
-                input,
-                tools: crate::tools::schema(),
-            },
-        )?;
-        ensure!(
-            body.len().saturating_sub(image_bytes) <= 1024 * 1024,
-            "本轮文本和工具上下文超过 1 MiB，请分步执行"
-        );
+        let options = json!({
+            "model":self.model,"stream":true,"store":false,
+            "include":["reasoning.encrypted_content"],
+            "instructions":instructions,"tools":crate::tools::schema()
+        });
+        journal.request(&options, input.count)?;
+        let (length, mut payload) = input.payload(&options)?;
         let mut http = Easy::new();
         http.url(&self.url)?;
         http.connect_timeout(Duration::from_secs(15))?;
@@ -96,18 +79,16 @@ impl Config {
         headers.append(&format!("Authorization: Bearer {}", self.key))?;
         http.http_headers(headers)?;
         http.post(true)?;
-        http.post_field_size(body.len() as u64)?;
-        let mut payload = body.as_slice();
-        let mut stream = Stream::default();
+        http.post_field_size(length)?;
+        let mut stream = Stream {
+            journal: Some(journal),
+            ..Stream::default()
+        };
         let mut failure = None;
         let result = {
             let mut transfer = http.transfer();
-            transfer.read_function(|buf| {
-                let n = payload.len().min(buf.len());
-                buf[..n].copy_from_slice(&payload[..n]);
-                payload = &payload[n..];
-                Ok(n)
-            })?;
+            transfer
+                .read_function(|buf| payload.read(buf).map_err(|_| curl::easy::ReadError::Abort))?;
             transfer.progress_function(|_, _, _, _| !stop.load(Ordering::Relaxed))?;
             transfer.write_function(|bytes| {
                 if let Err(e) = stream.feed(bytes, &mut delta) {
@@ -127,6 +108,11 @@ impl Config {
         if !(200..300).contains(&code) {
             stream.other.extend_from_slice(&stream.pending);
             let message = String::from_utf8_lossy(&stream.other);
+            if code == 413 || message.contains("context_length_exceeded") {
+                bail!(
+                    "HTTP {code}  完整历史超出网关或模型限制。记录已保留，可用 /new 开始新对话。"
+                );
+            }
             bail!(
                 "HTTP {code}  {}",
                 message.chars().take(420).collect::<String>()
@@ -137,7 +123,8 @@ impl Config {
 }
 
 #[derive(Default)]
-struct Stream {
+struct Stream<'a> {
+    journal: Option<&'a mut Journal>,
     pending: Vec<u8>,
     data: String,
     other: Vec<u8>,
@@ -145,7 +132,7 @@ struct Stream {
     received: usize,
 }
 
-impl Stream {
+impl Stream<'_> {
     fn feed(&mut self, bytes: &[u8], delta: &mut impl FnMut(&str)) -> Result<()> {
         self.received += bytes.len();
         ensure!(self.received <= 8 * 1024 * 1024, "响应超过 8 MiB");
@@ -178,6 +165,9 @@ impl Stream {
     }
 
     fn event(&mut self, mut event: Value, delta: &mut impl FnMut(&str)) -> Result<()> {
+        if let Some(journal) = &mut self.journal {
+            journal.event(&event)?;
+        }
         match event["type"].as_str().unwrap_or("") {
             "response.output_text.delta" | "response.refusal.delta" => {
                 if let Some(text) = event["delta"].as_str() {
@@ -206,12 +196,16 @@ impl Stream {
             return Ok(items);
         }
         // Some compatible endpoints ignore stream=true and return a JSON response.
-        if let Ok(mut response) = serde_json::from_slice::<Value>(&self.other) {
-            ensure!(
-                response["status"].as_str().is_none_or(|s| s == "completed"),
-                "模型响应未完成"
-            );
-            return output(&mut response);
+        if let Ok(response) = serde_json::from_slice::<Value>(&self.other) {
+            let status = match response["status"].as_str() {
+                None | Some("completed") => "response.completed",
+                Some("failed") => "response.failed",
+                _ => "response.incomplete",
+            };
+            let mut event = json!({"type":status});
+            event["response"] = response;
+            self.event(event, delta)?;
+            return self.output.context("缺少完整响应");
         }
         bail!("响应流中断，未收到 response.completed")
     }

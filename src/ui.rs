@@ -279,7 +279,7 @@ impl App {
             self.job = Some(agent::start(
                 self.config.clone(),
                 self.root.clone(),
-                self.session.context(),
+                self.session.path.clone(),
                 self.session.todo.clone(),
                 ask,
             ));
@@ -501,9 +501,9 @@ mod tests {
         drop(s);
         let mut s = Session::load(path)?;
         assert_eq!(s.history[0].display(), editor.display().0);
-        let mut turn = s.context();
-        turn.images.prepare(&mut turn.input)?;
-        let parts = turn.input[0]["content"].as_array().unwrap();
+        let mut turn = crate::history::History::load(&s.path, &false.into())?;
+        let first = turn.input.items()?;
+        let parts = first[0]["content"].as_array().unwrap();
         assert_eq!(parts.len(), 5);
         assert_eq!(parts[0]["text"], "左边");
         assert_eq!(
@@ -514,19 +514,31 @@ mod tests {
         assert_eq!(parts[3]["type"], "input_image");
         assert_eq!(parts[4]["text"], "右边");
         s.append(Kind::User, "再次查看".into())?;
-        let mut turn = s.context();
-        turn.images.prepare(&mut turn.input)?;
-        assert_eq!(turn.images.encoded, 0);
-        assert!(
-            turn.input[0]["content"]
-                .as_str()
-                .unwrap()
-                .contains("read_image id=2")
-        );
+        let mut turn = crate::history::History::load(&s.path, &false.into())?;
+        assert_eq!(turn.input.items()?[0], first[0]);
         assert!(turn.images.reread("0").is_err());
         assert!(turn.images.reread("3").is_err());
-        assert_eq!(turn.images.reread("2")?[0], parts[3]);
-        assert!(Session::new(dir)?.context().images.reread("1").is_err());
+        turn.journal.event(&serde_json::json!({"type":"response.completed","response":{"output":[
+            {"type":"function_call","name":"read_image","arguments":r#"{"id":"2"}"#,"call_id":"img"}
+        ]}}))?;
+        let mut result = serde_json::json!({"type":"function_call_output","call_id":"img","output":turn.images.reread("2")?});
+        turn.journal.tool(&result)?;
+        turn.images.expand(&mut result)?;
+        assert_eq!(result["output"][0], parts[3]);
+        s.append(Kind::User, "继续".into())?;
+        let restored = crate::history::History::load(&s.path, &false.into())?
+            .input
+            .items()?;
+        assert_eq!(restored[3], result);
+        assert_eq!(restored[4]["content"], "继续");
+        let mut other = Session::new(dir)?;
+        other.append(Kind::User, "new".into())?;
+        assert!(
+            crate::history::History::load(&other.path, &false.into())?
+                .images
+                .reread("1")
+                .is_err()
+        );
         Ok(())
     }
 

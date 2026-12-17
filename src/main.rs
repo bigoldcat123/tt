@@ -1,6 +1,7 @@
 mod agent;
 mod api;
 mod clipboard;
+mod history;
 mod images;
 mod session;
 mod tools;

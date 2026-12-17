@@ -1,17 +1,13 @@
-use crate::images::{Images, Part};
+use crate::{history::Journal, images::Part};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::{
     collections::VecDeque,
-    env,
     fs::{self, File, OpenOptions},
     io::{BufRead, BufReader, Write},
-    os::unix::{
-        ffi::OsStrExt,
-        fs::{DirBuilderExt, OpenOptionsExt},
-    },
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -29,6 +25,8 @@ pub enum Kind {
 #[derive(Serialize, Deserialize, Debug)]
 pub struct Entry {
     pub kind: Kind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<u64>,
     #[serde(flatten)]
     body: Body,
 }
@@ -40,12 +38,25 @@ enum Body {
     Content(Vec<Part>),
 }
 
-pub struct Turn {
-    pub input: Vec<Value>,
-    pub images: Images,
-}
-
 impl Entry {
+    pub fn user_input(&self) -> Value {
+        match &self.body {
+            Body::Text(text) => json!({"role":"user","content":text}),
+            Body::Content(parts) => {
+                let content: Vec<_> = parts
+                    .iter()
+                    .map(|part| match part {
+                        Part::Text { text } => json!({"type":"input_text","text":text}),
+                        Part::Image { path } => {
+                            json!({"type":"input_image","attachment":path,"detail":"auto"})
+                        }
+                    })
+                    .collect();
+                json!({"role":"user","content":content})
+            }
+        }
+    }
+
     pub fn display(&self) -> Cow<'_, str> {
         match &self.body {
             Body::Text(text) => Cow::Borrowed(text),
@@ -105,15 +116,6 @@ pub fn state_dir(root: &Path) -> Result<PathBuf> {
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(e) => return Err(e.into()),
     }
-    if !dir.join(".legacy-imported").try_exists()? {
-        let base = env::var_os("TT_HOME")
-            .map(PathBuf::from)
-            .or_else(|| env::var_os("XDG_STATE_HOME").map(|p| PathBuf::from(p).join("tt")))
-            .or_else(|| env::var_os("HOME").map(|p| PathBuf::from(p).join(".local/state/tt")));
-        if let Some(base) = base {
-            import_legacy(&base, root, &dir)?;
-        }
-    }
     Ok(dir)
 }
 
@@ -128,81 +130,6 @@ pub fn private_dir(dir: &Path) -> Result<()> {
             );
         }
         Err(e) => return Err(e.into()),
-    }
-    Ok(())
-}
-
-fn legacy_dir(base: &Path, root: &Path) -> PathBuf {
-    // The previous layout used the FNV-1a hash of the canonical workspace path.
-    let id = root
-        .as_os_str()
-        .as_bytes()
-        .iter()
-        .fold(0xcbf29ce484222325u64, |h, b| {
-            (h ^ u64::from(*b)).wrapping_mul(0x100000001b3)
-        });
-    base.join(format!("{id:016x}"))
-}
-
-// Publish only complete files. Never replace local changes or remove the originals.
-fn copy_legacy(source: &Path, dir: &Path) -> Result<bool> {
-    let target = dir.join(source.file_name().context("无效的旧数据文件名")?);
-    if target.try_exists()? {
-        return Ok(true);
-    }
-    let mut input = File::open(source)?;
-    match input.try_lock_shared() {
-        Ok(()) => {}
-        Err(fs::TryLockError::WouldBlock) => return Ok(false),
-        Err(fs::TryLockError::Error(e)) => return Err(e.into()),
-    }
-    let meta = input.metadata()?;
-    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-    let bytes = std::io::copy(&mut input, &mut tmp)?;
-    ensure!(bytes == meta.len(), "旧文件复制不完整");
-    tmp.as_file().set_modified(meta.modified()?)?;
-    match tmp.persist_noclobber(target) {
-        Ok(_) => {}
-        Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(e.into()),
-    }
-    Ok(true)
-}
-
-fn import_legacy(base: &Path, root: &Path, dir: &Path) -> Result<()> {
-    let old = legacy_dir(base, root);
-    let marker = old.join("workspace");
-    if !marker.try_exists()? || fs::read(marker)? != root.as_os_str().as_bytes() {
-        return Ok(());
-    }
-    let mut complete = true;
-    for entry in fs::read_dir(&old)? {
-        let entry = entry?;
-        let path = entry.path();
-        let kind = entry.file_type()?;
-        if kind.is_file()
-            && (entry.file_name() == "require-approval"
-                || path.extension().is_some_and(|ext| ext == "jsonl"))
-        {
-            complete &= copy_legacy(&path, dir)?;
-        } else if kind.is_dir() && entry.file_name() == "attachments" {
-            let images = dir.join("attachments");
-            private_dir(&images)?;
-            for image in fs::read_dir(path)? {
-                let image = image?;
-                if image.file_type()?.is_file() {
-                    complete &= copy_legacy(&image.path(), &images)?;
-                }
-            }
-        }
-    }
-    // A running legacy instance may still be appending to a locked session.
-    if complete {
-        OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .open(dir.join(".legacy-imported"))?;
     }
     Ok(())
 }
@@ -236,7 +163,13 @@ pub fn list(dir: &Path) -> Result<Vec<(PathBuf, String)>> {
         if path.extension().is_some_and(|e| e == "jsonl") && item.file_type()?.is_file() {
             let mut lines = BufReader::new(File::open(&path)?).lines();
             let title = match lines.next() {
-                Some(line) => title(&serde_json::from_str::<Entry>(&line?)?.display()),
+                Some(line) => {
+                    let first: Entry = serde_json::from_str(&line?)?;
+                    if first.kind != Kind::User || first.turn.is_none() {
+                        continue;
+                    }
+                    title(&first.display())
+                }
                 None => "新对话".into(),
             };
             files.push((item.metadata()?.modified()?, path, title));
@@ -317,6 +250,7 @@ impl Session {
 
     pub fn append(&mut self, kind: Kind, text: String) -> Result<()> {
         self.record(Entry {
+            turn: None,
             kind,
             body: Body::Text(text),
         })
@@ -324,71 +258,21 @@ impl Session {
 
     pub fn append_parts(&mut self, parts: Vec<Part>) -> Result<()> {
         self.record(Entry {
+            turn: None,
             kind: Kind::User,
             body: Body::Content(parts),
         })
     }
 
-    fn record(&mut self, entry: Entry) -> Result<()> {
+    fn record(&mut self, mut entry: Entry) -> Result<()> {
+        if entry.kind == Kind::User {
+            entry.turn = Some(Journal::create(&self.path, &entry)?);
+        }
         let mut data = serde_json::to_vec(&entry)?;
         data.push(b'\n');
         self.log.write_all(&data)?;
         self.push(entry);
         Ok(())
-    }
-
-    pub fn context(&self) -> Turn {
-        let mut entries = vec![];
-        let mut budget = 64 * 1024;
-        for entry in self.history.iter().rev() {
-            if !matches!(entry.kind, Kind::User | Kind::Assistant) {
-                continue;
-            }
-            if entry.size() > budget {
-                break;
-            }
-            budget -= entry.size();
-            entries.push(entry);
-        }
-        while entries.last().is_some_and(|entry| entry.kind != Kind::User) {
-            entries.pop();
-        }
-        let mut input = vec![];
-        let mut images = Images::default();
-        images.dir = self.path.parent().unwrap().to_owned();
-        for (index, entry) in entries.into_iter().enumerate().rev() {
-            let role = if entry.kind == Kind::User {
-                "user"
-            } else {
-                "assistant"
-            };
-            let content = match &entry.body {
-                Body::Text(text) => Cow::Borrowed(text.as_str()),
-                Body::Content(parts) if index == 0 => {
-                    // Materialize only the newest images, on the worker thread.
-                    images.current = parts.clone();
-                    Cow::Borrowed("")
-                }
-                Body::Content(parts) => {
-                    let mut text = String::new();
-                    for part in parts {
-                        match part {
-                            Part::Text { text: s } => text.push_str(s),
-                            Part::Image { path } => {
-                                images.history.push(path.clone());
-                                text.push_str(&format!(
-                                    "[past image: read_image id={}]",
-                                    images.history.len()
-                                ));
-                            }
-                        }
-                    }
-                    Cow::Owned(text)
-                }
-            };
-            input.push(json!({"role":role,"content":content}));
-        }
-        Turn { input, images }
     }
 }
 
@@ -419,47 +303,18 @@ mod tests {
     }
 
     #[test]
-    fn imports_available_legacy_files_without_overwriting() -> Result<()> {
+    fn only_sessions_with_a_turn_journal_are_resumed() -> Result<()> {
         let tmp = tempfile::tempdir()?;
-        let root = tmp.path().join("project");
-        fs::create_dir(&root)?;
-        let base = tmp.path().join("old");
-        let old = legacy_dir(&base, &root);
-        fs::create_dir_all(old.join("attachments"))?;
-        fs::write(old.join("workspace"), root.as_os_str().as_bytes())?;
-        fs::write(old.join("attachments/photo.png"), b"photo")?;
-        set_approval(&old, true)?;
-        let mut active = Session::new(&old)?;
-        active.append(Kind::User, "busy".into())?;
-        let locked_name = active.path.file_name().unwrap().to_owned();
-        let mut ready = Session::new(&old)?;
-        ready.append(Kind::User, "ready".into())?;
-        let timestamp = ready.path.metadata()?.modified()?;
-        drop(ready);
-        let local = state_dir(&root)?;
-        import_legacy(&base, &root, &local)?;
-        assert!(!local.join(".legacy-imported").exists());
-        assert!(!local.join(&locked_name).exists());
-        assert!(approval_required(&local)?);
-        assert_eq!(fs::read(local.join("attachments/photo.png"))?, b"photo");
-        assert_eq!(list(&local)?.len(), 1);
-        let mut current = Session::resume(&local)?;
-        assert_eq!(current.path.metadata()?.modified()?, timestamp);
-        current.append(Kind::Assistant, "keep".into())?;
-        drop(current);
-        active.append(Kind::Assistant, "last".into())?;
-        drop(active);
-        import_legacy(&base, &root, &local)?;
-        assert!(local.join(".legacy-imported").exists());
-        assert_eq!(list(&local)?.len(), 2);
-        assert_eq!(list(&old)?.len(), 2);
-        for (path, title) in list(&local)? {
-            let session = Session::load(path)?;
-            assert_eq!(
-                session.history.back().unwrap().display(),
-                if title == "busy" { "last" } else { "keep" }
-            );
-        }
+        let dir = state_dir(tmp.path())?;
+        let unlinked = dir.join("1.jsonl");
+        let data = r#"{"kind":"user","text":"no events"}"#;
+        fs::write(&unlinked, data)?;
+        assert!(list(&dir)?.is_empty());
+        let mut session = Session::resume(&dir)?;
+        assert_ne!(session.path, unlinked);
+        session.append(Kind::User, "new".into())?;
+        assert_eq!(list(&dir)?, vec![(session.path.clone(), "new".into())]);
+        assert_eq!(fs::read_to_string(unlinked)?, data);
         Ok(())
     }
 
@@ -507,7 +362,7 @@ mod tests {
         one.append(Kind::Todo, "test".into())?;
         one.append(Kind::Tool, "secret".into())?;
         let two = Session::new(&a)?;
-        assert!(two.context().input.is_empty() && two.todo.is_empty());
+        assert!(two.history.is_empty() && two.todo.is_empty());
         assert_eq!(list(&a)?.len(), 2);
         assert!(list(&b)?.is_empty());
         let path = one.path.clone();
@@ -516,8 +371,10 @@ mod tests {
         let restored = Session::load(path)?;
         assert_eq!(restored.todo, "test");
         assert_eq!(
-            restored.context().input,
-            vec![json!({"role":"user","content":"你好"})]
+            crate::history::History::load(&restored.path, &false.into())?
+                .input
+                .items()?,
+            json!([{"role":"user","content":"你好"}])
         );
         Ok(())
     }

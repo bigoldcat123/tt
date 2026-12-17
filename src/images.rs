@@ -113,17 +113,20 @@ impl Draft {
     }
 }
 
-#[derive(Default)]
 pub struct Images {
-    pub dir: PathBuf,
-    pub history: Vec<String>,
-    pub current: Vec<Part>,
-    used: usize,
-    pub encoded: usize,
+    dir: PathBuf,
+    history: Vec<String>,
 }
 
 impl Images {
-    fn image(&mut self, path: &str) -> Result<Value> {
+    pub fn new(dir: &Path) -> Self {
+        Self {
+            dir: dir.into(),
+            history: vec![],
+        }
+    }
+
+    fn image(&self, path: &str) -> Result<String> {
         let name = path
             .strip_prefix("attachments/")
             .context("无效的附件引用")?;
@@ -133,38 +136,43 @@ impl Images {
                 && matches!(&name[64..], ".png" | ".jpeg" | ".webp" | ".gif"),
             "无效的附件名称"
         );
-        let bytes = load(&self.dir.join(path), MAX_BYTES - self.used)?;
+        let bytes = load(&self.dir.join(path), MAX_BYTES)?;
         ensure!(reference(&bytes)? == path, "附件内容与哈希不匹配");
         let mut url = format!("data:image/{};base64,", format(&bytes)?);
         STANDARD.encode_string(&bytes, &mut url);
-        self.used += bytes.len();
-        self.encoded += url.len();
-        let mut part = json!({"type":"input_image","detail":"auto"});
-        part["image_url"] = Value::String(url);
-        Ok(part)
+        Ok(url)
     }
 
-    pub fn prepare(&mut self, input: &mut [Value]) -> Result<()> {
-        if self.current.is_empty() {
-            return Ok(());
+    // Only our local input records contain attachment references. API output
+    // items (including opaque reasoning fields) never go through this conversion.
+    pub fn expand(&mut self, item: &mut Value) -> Result<()> {
+        let user = item["role"] == "user";
+        let field = if user { "content" } else { "output" };
+        if let Some(parts) = item.get_mut(field).and_then(Value::as_array_mut) {
+            for part in parts {
+                if part["type"] != "input_image" {
+                    continue;
+                }
+                let path = part
+                    .as_object_mut()
+                    .and_then(|obj| obj.remove("attachment"))
+                    .context("缺少附件引用")?;
+                let path = path.as_str().context("附件路径无效")?;
+                part["image_url"] = Value::String(self.image(path)?);
+                if user {
+                    self.history.push(path.into());
+                }
+            }
         }
-        let mut parts = vec![];
-        for part in std::mem::take(&mut self.current) {
-            parts.push(match part {
-                Part::Text { text } => json!({"type":"input_text","text":text}),
-                Part::Image { path } => self.image(&path)?,
-            });
-        }
-        input.last_mut().context("缺少用户消息")?["content"] = Value::Array(parts);
         Ok(())
     }
 
-    pub fn reread(&mut self, id: &str) -> Result<Value> {
+    pub fn reread(&self, id: &str) -> Result<Value> {
         let i = id
             .parse::<usize>()?
             .checked_sub(1)
             .context("图片编号从 1 开始")?;
         let path = self.history.get(i).context("当前对话无此历史图片")?.clone();
-        Ok(Value::Array(vec![self.image(&path)?]))
+        Ok(json!([{"type":"input_image","attachment":path,"detail":"auto"}]))
     }
 }
