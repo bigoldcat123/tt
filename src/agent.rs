@@ -240,6 +240,7 @@ mod tests {
             url: format!("http://{}/v1/responses", listener.local_addr()?),
             key: "test".into(),
             model: "test".into(),
+            effort: crate::api::Effort::High,
         };
         let server = thread::spawn(move || -> Result<()> {
             let calls = json!([
@@ -250,12 +251,14 @@ mod tests {
             let first = exchange(&listener, calls.clone())?;
             assert_eq!(first["stream"], true);
             assert_eq!(first["store"], false);
+            assert_eq!(first["reasoning"], json!({"effort":"high"}));
             assert_eq!(first["include"], json!(["reasoning.encrypted_content"]));
             assert_eq!(first["tools"].as_array().unwrap().len(), 10);
             let second = exchange(
                 &listener,
                 json!([{"type":"message","content":[{"type":"output_text","text":"done"}]}]),
             )?;
+            assert_eq!(second["reasoning"], first["reasoning"]);
             let input = second["input"].as_array().unwrap();
             assert_eq!(&input[1..4], calls.as_array().unwrap());
             assert_eq!(

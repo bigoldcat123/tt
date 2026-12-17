@@ -18,7 +18,7 @@ use std::{
     time::Duration,
 };
 
-const HELP: &str = "  /new         新建独立对话       Ctrl+N\n  /sessions    切换历史对话       Ctrl+L\n  /approval    查看工具权限，on 开启确认，off 完全访问\n  /todo        查看本对话的待办\n  /help        显示快捷键\n  /quit        退出               Ctrl+C\n\n  Ctrl+V 粘贴截图或多张图片   退格删除图片\n  Enter 发送   Ctrl+J 换行   Ctrl+U 清空输入\n  滚轮或 PgUp / PgDn 滚动   Esc 取消生成或关闭面板";
+const HELP: &str = "  /new         新建独立对话       Ctrl+N\n  /sessions    切换历史对话       Ctrl+L\n  /approval    查看工具权限，on 开启确认，off 完全访问\n  /todo        查看本对话的待办\n  /help        显示快捷键\n  /quit        退出               Ctrl+C\n\n  Shift+Tab 切换推理强度（low → medium → high）\n  Ctrl+V 粘贴截图或多张图片   退格删除图片\n  Enter 发送   Ctrl+J 换行   Ctrl+U 清空输入\n  滚轮或 PgUp / PgDn 滚动   Esc 取消生成或关闭面板";
 
 #[derive(Default)]
 struct Editor {
@@ -402,6 +402,12 @@ impl App {
                 _ if cancel => return Ok(true),
                 Key::Char('n') if ctrl => return self.command("/new"),
                 Key::Char('l') if ctrl => return self.command("/sessions"),
+                Key::BackTab | Key::Tab
+                    if event.modifiers == Mods::SHIFT
+                        || (key == Key::BackTab && event.modifiers.is_empty()) =>
+                {
+                    self.config.effort = self.config.effort.next();
+                }
                 Key::Enter if event.modifiers.intersects(Mods::ALT | Mods::SHIFT) => {
                     self.editor.insert("\n")
                 }
@@ -462,6 +468,27 @@ mod tests {
     use super::*;
     use base64::{Engine, engine::general_purpose::STANDARD};
     use std::fs;
+
+    #[test]
+    fn shift_tab_cycles_effort_without_changing_draft() -> Result<()> {
+        use crate::api::Effort;
+        let tmp = tempfile::tempdir()?;
+        let mut app = App::open(tmp.path().into())?;
+        app.editor.insert("草稿");
+        assert_eq!(app.config.effort, Effort::Medium);
+        for (key, mods, expected) in [
+            (Key::Tab, Mods::NONE, Effort::Medium),
+            (Key::BackTab, Mods::SHIFT, Effort::High),
+            (Key::BackTab, Mods::NONE, Effort::Low),
+            (Key::Tab, Mods::SHIFT, Effort::Medium),
+        ] {
+            assert!(!app.key(KeyEvent::new(key, mods), 10)?);
+            assert_eq!(app.config.effort, expected);
+        }
+        assert_eq!(app.editor.text, "草稿");
+        assert_eq!(app.editor.pos, "草稿".len());
+        Ok(())
+    }
 
     #[test]
     fn paste_edit_persist_and_reread() -> Result<()> {

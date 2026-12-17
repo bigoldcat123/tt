@@ -9,11 +9,37 @@ use std::{
     time::Duration,
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Effort {
+    Low,
+    Medium,
+    High,
+}
+
+impl Effort {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Low => Self::Medium,
+            Self::Medium => Self::High,
+            Self::High => Self::Low,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low 🌛",
+            Self::Medium => "medium 🌍",
+            Self::High => "high 🌞",
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Config {
     pub url: String,
     pub key: String,
     pub model: String,
+    pub effort: Effort,
 }
 
 fn endpoint(base: &str) -> String {
@@ -33,6 +59,7 @@ impl Config {
             url: endpoint(&base),
             key: env::var("OPENAI_API_KEY").unwrap_or_default(),
             model: env::var("OPENAI_MODEL").unwrap_or_else(|_| "gpt-5-mini".into()),
+            effort: Effort::Medium,
         }
     }
 
@@ -61,6 +88,7 @@ impl Config {
         self.validate()?;
         let options = json!({
             "model":self.model,"stream":true,"store":false,
+            "reasoning":{"effort":self.effort.as_str()},
             "include":["reasoning.encrypted_content"],
             "instructions":instructions,"tools":crate::tools::schema()
         });

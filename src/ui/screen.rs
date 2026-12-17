@@ -1,4 +1,5 @@
 use super::{App, Kind};
+use crate::api::Effort;
 use crossterm::{
     cursor::{Hide, MoveTo, Show},
     event::{DisableBracketedPaste, EnableBracketedPaste},
@@ -49,11 +50,14 @@ fn columns(text: &str) -> usize {
     text.chars().map(|c| sanitize(c).width().unwrap_or(0)).sum()
 }
 
-fn footer(model: &str, title: &str, path: &str, width: usize) -> String {
-    // Reserve two columns each for the left margin and the gap between fields.
-    let available = width - 4;
+fn footer(model: &str, effort: Effort, title: &str, path: &str, width: usize) -> String {
+    // Keep the effort visible even when the model, title and path need shortening.
+    let effort = effort.as_str();
+    let available = width - 4 - columns(effort) - 3;
     let left_width = columns(model) + 3 + columns(title);
-    let path_budget = (available / 3).max(available.saturating_sub(left_width));
+    let path_budget = (available / 3)
+        .max(6)
+        .max(available.saturating_sub(left_width));
     let mut right = path.to_owned();
     if columns(path) > path_budget {
         let mut remaining = path_budget - 1;
@@ -78,7 +82,7 @@ fn footer(model: &str, title: &str, path: &str, width: usize) -> String {
     };
     let model = shorten(model, budget - columns(title).min(4));
     let title = shorten(title, budget - columns(&model));
-    let left = format!("  {model} · {title}");
+    let left = format!("  {model} · {effort} · {title}");
     let gap = width - columns(&left) - columns(&right);
     format!("{left}{}{right}", " ".repeat(gap))
 }
@@ -324,6 +328,7 @@ impl Screen {
             AQUA,
             footer(
                 &app.config.model,
+                app.config.effort,
                 &app.session.title,
                 &app.root.to_string_lossy(),
                 width,
@@ -366,14 +371,20 @@ mod tests {
     #[test]
     fn footer_aligns_mixed_width_fields() {
         let path = "/Users/example/开发/项目";
-        let line = footer("gpt-5.6", "对话标题", path, 80);
-        assert!(line.starts_with("  gpt-5.6 · 对话标题  "));
+        let line = footer("gpt-5.6", Effort::High, "对话标题", path, 80);
+        assert!(line.starts_with("  gpt-5.6 · high · 对话标题  "));
         assert!(line.ends_with(path));
         assert_eq!(columns(&line), 80);
         for width in 28..80 {
-            let line = footer("model-with-a-long-name", "很长的对话标题", path, width);
+            let line = footer(
+                "model-with-a-long-name",
+                Effort::Medium,
+                "很长的对话标题",
+                path,
+                width,
+            );
             assert_eq!(columns(&line), width);
-            assert!(line.contains(" · 很") && line.ends_with("/项目"));
+            assert!(line.contains(" · medium · 很") && line.ends_with("/项目"));
         }
     }
 

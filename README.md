@@ -29,6 +29,7 @@ unset OPENAI_API_KEY
 
 | 快捷键或命令 | 功能 |
 | --- | --- |
+| Shift+Tab | 在输入框中循环切换推理强度，底栏显示当前档位 |
 | Ctrl+V | 粘贴剪贴板中的截图、单张或多张图片 |
 | Backspace、Delete | 删除光标前、后的文字或整张图片 |
 | Enter、Ctrl+J | 发送、换行。支持粘贴多行文本 |
@@ -43,6 +44,8 @@ unset OPENAI_API_KEY
 | y、n | 开启确认后，允许或拒绝当前操作 |
 | Esc | 停止本轮任务、关闭面板或回到底部 |
 | Ctrl+C、`/quit` | 空闲时退出，任务运行时 Ctrl+C 取消任务 |
+
+启动时推理强度默认为 `medium`（中等）。空闲时按 Shift+Tab 按 `low`（低）→ `medium`（中等）→ `high`（高）→ `low` 循环切换。切换对话时保留当前档位，重启后恢复默认值。每轮任务的所有请求都通过 `reasoning.effort` 发送该档位，请使用支持相应档位的模型和网关。
 
 ## 粘贴图片
 
