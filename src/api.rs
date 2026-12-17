@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use curl::easy::{Easy, List};
-use serde_json::{Value, json};
+use serde::Serialize;
+use serde_json::Value;
 use std::{
     env,
     sync::atomic::{AtomicBool, Ordering},
@@ -51,15 +52,37 @@ impl Config {
     pub fn request(
         &self,
         input: &[Value],
+        image_bytes: usize,
         instructions: &str,
         stop: &AtomicBool,
         mut delta: impl FnMut(&str),
     ) -> Result<Vec<Value>> {
         self.validate()?;
-        let body = serde_json::to_vec(&json!({
-            "model":self.model, "stream":true, "store":false,
-            "instructions":instructions, "input":input, "tools":crate::tools::schema(),
-        }))?;
+        #[derive(Serialize)]
+        struct Request<'a> {
+            model: &'a str,
+            stream: bool,
+            store: bool,
+            instructions: &'a str,
+            input: &'a [Value],
+            tools: Vec<Value>,
+        }
+        let mut body = Vec::with_capacity(image_bytes + 8192);
+        serde_json::to_writer(
+            &mut body,
+            &Request {
+                model: &self.model,
+                stream: true,
+                store: false,
+                instructions,
+                input,
+                tools: crate::tools::schema(),
+            },
+        )?;
+        ensure!(
+            body.len().saturating_sub(image_bytes) <= 1024 * 1024,
+            "本轮文本和工具上下文超过 1 MiB，请分步执行"
+        );
         let mut http = Easy::new();
         http.url(&self.url)?;
         http.connect_timeout(Duration::from_secs(15))?;
@@ -68,14 +91,23 @@ impl Config {
         let mut headers = List::new();
         headers.append("Content-Type: application/json")?;
         headers.append("Accept: text/event-stream")?;
+        // Avoid waiting for 100 Continue on large uploads to compatible gateways.
+        headers.append("Expect:")?;
         headers.append(&format!("Authorization: Bearer {}", self.key))?;
         http.http_headers(headers)?;
-        http.post_fields_copy(&body)?;
-        drop(body);
+        http.post(true)?;
+        http.post_field_size(body.len() as u64)?;
+        let mut payload = body.as_slice();
         let mut stream = Stream::default();
         let mut failure = None;
         let result = {
             let mut transfer = http.transfer();
+            transfer.read_function(|buf| {
+                let n = payload.len().min(buf.len());
+                buf[..n].copy_from_slice(&payload[..n]);
+                payload = &payload[n..];
+                Ok(n)
+            })?;
             transfer.progress_function(|_, _, _, _| !stop.load(Ordering::Relaxed))?;
             transfer.write_function(|bytes| {
                 if let Err(e) = stream.feed(bytes, &mut delta) {

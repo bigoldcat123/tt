@@ -161,7 +161,7 @@ fn transcript(app: &mut App, width: usize, height: usize) -> Vec<Row> {
             break;
         }
         let mut chunk = vec![];
-        bubble(&mut chunk, &entry.kind, &entry.text, width);
+        bubble(&mut chunk, &entry.kind, &entry.display(), width);
         len += chunk.len();
         chunks.push(chunk);
     }
@@ -291,7 +291,8 @@ impl Screen {
             rows.push((GOLD, "─".repeat(width)));
             rows.push((GOLD, "  y 允许   n 拒绝   ↑↓ 滚动   Esc 取消本轮".into()));
         } else {
-            let (lines, (cx, cy)) = wrap(&app.editor.text, width - 5, app.editor.pos);
+            let (display, pos) = app.editor.display();
+            let (lines, (cx, cy)) = wrap(&display, width - 5, pos);
             let count = if app.job.is_some() {
                 1
             } else {

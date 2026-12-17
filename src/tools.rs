@@ -33,6 +33,11 @@ pub fn schema() -> Vec<Value> {
     }
     let path = ("path", "Workspace-relative path");
     vec![
+        tool(
+            "read_image",
+            "Load a previous image from this conversation using its read_image id.",
+            &[("id", "Decimal image ID from a past image reference")],
+        ),
         tool("list", "List directory entries. Use . for root.", &[path]),
         tool(
             "read",
@@ -301,7 +306,7 @@ pub fn execute(
     name: &str,
     args: &Value,
     stop: &AtomicBool,
-    approve: impl FnOnce(&str) -> bool,
+    approve: Option<&dyn Fn(&str) -> bool>,
 ) -> Result<String> {
     let field = |key: &str| {
         args[key]
@@ -309,7 +314,9 @@ pub fn execute(
             .with_context(|| format!("缺少参数 {key}"))
     };
     ensure!(!stop.load(Ordering::Relaxed), "已取消");
-    if matches!(name, "write" | "edit" | "shell" | "web_fetch") {
+    if let Some(approve) = approve
+        && matches!(name, "write" | "edit" | "shell" | "web_fetch")
+    {
         let preview = format!("{name}\n{}", serde_json::to_string_pretty(args)?);
         ensure!(
             approve(&preview) && !stop.load(Ordering::Relaxed),
@@ -385,7 +392,7 @@ mod tests {
     fn files_and_search() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let stop = AtomicBool::new(false);
-        let run = |name: &str, args: Value| execute(tmp.path(), name, &args, &stop, |_| true);
+        let run = |name: &str, args: Value| execute(tmp.path(), name, &args, &stop, None);
         let file = "dir/test.txt";
         run("write", json!({"path":file,"content":"abc\n你好\nabc"}))?;
         assert!(run("edit", json!({"path":file,"old":"abc","new":"duplicate"})).is_err());
@@ -418,13 +425,13 @@ mod tests {
                     "write",
                     &json!({"path":path,"content":"no"}),
                     &stop,
-                    |_| true
+                    None
                 )
                 .is_err()
             );
         }
         for name in ["shell", "write", "edit", "web_fetch"] {
-            let error = execute(&root, name, &json!({}), &stop, |_| false).unwrap_err();
+            let error = execute(&root, name, &json!({}), &stop, Some(&|_| false)).unwrap_err();
             assert!(error.to_string().contains("拒绝"));
         }
         assert!(!tmp.path().join("x").exists());

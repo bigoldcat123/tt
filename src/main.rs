@@ -1,5 +1,7 @@
 mod agent;
 mod api;
+mod clipboard;
+mod images;
 mod session;
 mod tools;
 mod ui;
@@ -16,7 +18,7 @@ fn main() -> Result<()> {
     let path = args.next().unwrap_or_else(|| ".".into());
     if path == "-h" || path == "--help" {
         println!(
-            "tt [工作目录]\n\nOPENAI_API_KEY   API 密钥\nOPENAI_BASE_URL  API 根地址，默认 https://api.openai.com/v1\nOPENAI_MODEL     默认 gpt-5-mini\nTT_HOME          自定义会话保存目录\n\nCtrl+N 新建  Ctrl+L 会话列表  /help 帮助  Ctrl+C 取消或退出"
+            "tt [工作目录]\n\nOPENAI_API_KEY   API 密钥\nOPENAI_BASE_URL  API 根地址，默认 https://api.openai.com/v1\nOPENAI_MODEL     默认 gpt-5-mini\nTT_HOME          自定义会话保存目录\n\nCtrl+V 粘贴图片  Ctrl+N 新建  Ctrl+L 会话列表  /help 帮助  Ctrl+C 取消或退出"
         );
         return Ok(());
     }

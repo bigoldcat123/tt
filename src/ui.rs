@@ -3,28 +3,104 @@ mod screen;
 use crate::{
     agent::{self, Event, Job},
     api::Config,
+    clipboard::{self, Paste},
+    images::{Draft, MARK, MAX_BYTES, MAX_COUNT, Part},
     session::{self, Kind, Session},
 };
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use crossterm::event::{
     self, KeyCode as Key, KeyEvent, KeyEventKind, KeyModifiers as Mods, MouseEventKind,
 };
 use std::{
-    path::PathBuf,
+    borrow::Cow,
+    path::{Path, PathBuf},
     sync::mpsc::{SyncSender, TryRecvError},
     time::Duration,
 };
 
-const HELP: &str = "  /new         新建独立对话       Ctrl+N\n  /sessions    切换历史对话       Ctrl+L\n  /todo        查看本对话的待办\n  /help        显示快捷键\n  /quit        退出               Ctrl+C\n\n  Enter 发送   Ctrl+J 换行   Ctrl+U 清空输入\n  滚轮或 PgUp / PgDn 滚动   Esc 取消生成或关闭面板";
+const HELP: &str = "  /new         新建独立对话       Ctrl+N\n  /sessions    切换历史对话       Ctrl+L\n  /approval    查看工具权限，on 开启确认，off 完全访问\n  /todo        查看本对话的待办\n  /help        显示快捷键\n  /quit        退出               Ctrl+C\n\n  Ctrl+V 粘贴截图或多张图片   退格删除图片\n  Enter 发送   Ctrl+J 换行   Ctrl+U 清空输入\n  滚轮或 PgUp / PgDn 滚动   Esc 取消生成或关闭面板";
 
 #[derive(Default)]
 struct Editor {
     text: String,
     pos: usize,
+    images: Vec<Draft>,
 }
 
 impl Editor {
+    fn display(&self) -> (Cow<'_, str>, usize) {
+        if self.images.is_empty() {
+            return (Cow::Borrowed(&self.text), self.pos);
+        }
+        let mut index = 0;
+        let mut text = String::new();
+        let mut cursor = 0;
+        for (offset, c) in self.text.char_indices() {
+            if offset == self.pos {
+                cursor = text.len();
+            }
+            if c == MARK {
+                index += 1;
+                text.push_str(&format!("[Image #{index}]"));
+            } else {
+                text.push(c);
+            }
+        }
+        if self.pos == self.text.len() {
+            cursor = text.len();
+        }
+        (Cow::Owned(text), cursor)
+    }
+
+    fn paste(&mut self, paste: Paste) -> Result<()> {
+        match paste {
+            Paste::Text(s) => self.insert(&s),
+            Paste::Images(images) => {
+                ensure!(
+                    self.images.len() + images.len() <= MAX_COUNT,
+                    "每条消息最多 16 张图片"
+                );
+                let marks = MARK.to_string().repeat(images.len());
+                ensure!(self.text.len() + marks.len() <= 32768, "输入框已满");
+                let index = self.text[..self.pos].matches(MARK).count();
+                self.images.splice(index..index, images);
+                self.text.insert_str(self.pos, &marks);
+                self.pos += marks.len();
+            }
+        }
+        Ok(())
+    }
+
+    fn parts(&self, dir: &Path) -> Result<Vec<Part>> {
+        let mut parts = vec![];
+        for (i, text) in self.text.split(MARK).enumerate() {
+            if i > 0 {
+                parts.push(self.images[i - 1].save(dir)?);
+            }
+            if !text.is_empty() {
+                parts.push(Part::Text { text: text.into() });
+            }
+        }
+        Ok(parts)
+    }
+
+    fn remove(&mut self, start: usize, end: usize) {
+        if self.text[start..end].starts_with(MARK) {
+            self.images.remove(self.text[..start].matches(MARK).count());
+        }
+        self.text.drain(start..end);
+        self.pos = start;
+    }
+
     fn insert(&mut self, s: &str) {
+        // Only clipboard image objects can insert the reserved placeholder.
+        let clean;
+        let s = if s.contains(MARK) {
+            clean = s.replace(MARK, "�");
+            &clean
+        } else {
+            s
+        };
         let space = 32768 - self.text.len();
         let s = &s[..s.floor_char_boundary(space.min(s.len()))];
         self.text.insert_str(self.pos, s);
@@ -36,13 +112,8 @@ impl Editor {
             .text
             .ceil_char_boundary((self.pos + 1).min(self.text.len()));
         match key {
-            Key::Backspace => {
-                self.text.drain(prev..self.pos);
-                self.pos = prev;
-            }
-            Key::Delete => {
-                self.text.drain(self.pos..next);
-            }
+            Key::Backspace => self.remove(prev, self.pos),
+            Key::Delete => self.remove(self.pos, next),
             Key::Home => self.pos = 0,
             Key::End => self.pos = self.text.len(),
             Key::Left => self.pos = prev,
@@ -114,6 +185,41 @@ impl App {
         self.editor = Editor::default();
     }
 
+    fn paste(&mut self, text: Option<String>) {
+        let remaining = MAX_BYTES
+            - self
+                .editor
+                .images
+                .iter()
+                .map(|image| image.size)
+                .sum::<usize>();
+        let paste = match text {
+            Some(s) => clipboard::pasted(&self.root, &self.dir, s, remaining),
+            None => clipboard::system(&self.root, &self.dir, remaining),
+        };
+        self.note = match paste.and_then(|paste| self.editor.paste(paste)) {
+            Ok(()) => String::new(),
+            Err(e) => format!("粘贴失败  {e:#}"),
+        };
+        self.scroll = 0;
+    }
+
+    fn approval_command(&self, command: &str) -> Result<String> {
+        let mut args = command.split_whitespace().skip(1);
+        match (args.next(), args.next()) {
+            (None, None) => {}
+            (Some("on"), None) => session::set_approval(&self.dir, true)?,
+            (Some("off"), None) => session::set_approval(&self.dir, false)?,
+            _ => return Ok("用法  /approval [on|off]".into()),
+        }
+        Ok(if session::approval_required(&self.dir)? {
+            "当前目录已开启确认。写入、编辑、Shell 和网页请求需逐次允许。\n/approval off 恢复完全访问"
+                .into()
+        } else {
+            "当前目录为完全访问。所有工具直接执行，无需确认。\n/approval on 开启确认".into()
+        })
+    }
+
     fn command(&mut self, command: &str) -> Result<bool> {
         self.note.clear();
         self.scroll = 0;
@@ -133,6 +239,11 @@ impl App {
                     self.picker = Some(Picker { items, index });
                 }
             }
+            cmd if cmd.split_whitespace().next() == Some("/approval") => {
+                self.note = self
+                    .approval_command(cmd)
+                    .unwrap_or_else(|e| format!("无法访问权限设置  {e}"));
+            }
             "/todo" => {
                 self.note = if self.session.todo.is_empty() {
                     "暂无待办".into()
@@ -144,22 +255,39 @@ impl App {
             "/quit" => return Ok(true),
             "" => {}
             text => {
-                if let Err(e) = self.config.validate() {
-                    self.note = e.to_string();
-                    self.editor.insert(text);
-                    return Ok(false);
-                }
-                self.session.append(Kind::User, text.into())?;
-                self.status = "等待响应".into();
-                self.job = Some(agent::start(
-                    self.config.clone(),
-                    self.root.clone(),
-                    self.session.context(),
-                    self.session.todo.clone(),
-                ));
+                self.editor.insert(text);
+                self.submit();
             }
         }
         Ok(false)
+    }
+
+    fn submit(&mut self) {
+        self.scroll = 0;
+        self.note.clear();
+        let result = (|| -> Result<()> {
+            self.config.validate()?;
+            let ask = session::approval_required(&self.dir)?;
+            if self.editor.images.is_empty() {
+                self.session
+                    .append(Kind::User, self.editor.text.trim().into())?;
+            } else {
+                self.session.append_parts(self.editor.parts(&self.dir)?)?;
+            }
+            self.editor = Editor::default();
+            self.status = "等待响应".into();
+            self.job = Some(agent::start(
+                self.config.clone(),
+                self.root.clone(),
+                self.session.context(),
+                self.session.todo.clone(),
+                ask,
+            ));
+            Ok(())
+        })();
+        if let Err(e) = result {
+            self.note = format!("发送失败  {e:#}");
+        }
     }
 
     fn poll_job(&mut self) -> Result<bool> {
@@ -277,6 +405,8 @@ impl App {
                 Key::Enter if event.modifiers.intersects(Mods::ALT | Mods::SHIFT) => {
                     self.editor.insert("\n")
                 }
+                Key::Char('v') if ctrl => self.paste(None),
+                Key::Enter if !self.editor.images.is_empty() => self.submit(),
                 Key::Enter => {
                     let text = std::mem::take(&mut self.editor).text;
                     return self.command(text.trim());
@@ -312,8 +442,7 @@ pub fn run(root: PathBuf) -> Result<()> {
                 }
             }
             event::Event::Paste(s) if app.job.is_none() && app.picker.is_none() => {
-                app.editor
-                    .insert(&s.replace("\r\n", "\n").replace('\r', "\n"));
+                app.paste(Some(s));
             }
             event::Event::Mouse(mouse) if app.picker.is_none() => match mouse.kind {
                 MouseEventKind::ScrollUp => app.scroll_by(-3),
@@ -326,4 +455,97 @@ pub fn run(root: PathBuf) -> Result<()> {
         dirty = true;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use std::fs;
+
+    #[test]
+    fn paste_edit_persist_and_reread() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        let first = dir.join("one.png");
+        let second = dir.join("two.png");
+        let png=STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")?;
+        fs::write(&first, &png)?;
+        fs::write(&second, &png)?;
+        let mut editor = Editor::default();
+        editor.insert("左边");
+        editor.paste(clipboard::pasted(
+            dir,
+            dir,
+            "one.png\ntwo.png".into(),
+            MAX_BYTES,
+        )?)?;
+        editor.insert("右边");
+        assert_eq!(editor.display().0, "左边[Image #1][Image #2]右边");
+        editor.key(Key::Left, false);
+        editor.key(Key::Left, false);
+        editor.key(Key::Backspace, false);
+        assert_eq!(editor.display().0, "左边[Image #1]右边");
+        editor.key(Key::Left, false);
+        editor.paste(clipboard::pasted(dir, dir, "one.png".into(), MAX_BYTES)?)?;
+        editor.insert("中间");
+        assert_eq!(editor.display().0, "左边[Image #1]中间[Image #2]右边");
+        fs::remove_file(&first)?;
+        fs::remove_file(&second)?;
+        let mut s = Session::new(dir)?;
+        s.append_parts(editor.parts(dir)?)?;
+        assert_eq!(fs::read_dir(dir.join("attachments"))?.count(), 1);
+        let log = fs::read_to_string(&s.path)?;
+        assert!(log.contains("attachments/") && !log.contains("base64"));
+        let path = s.path.clone();
+        drop(s);
+        let mut s = Session::load(path)?;
+        assert_eq!(s.history[0].display(), editor.display().0);
+        let mut turn = s.context();
+        turn.images.prepare(&mut turn.input)?;
+        let parts = turn.input[0]["content"].as_array().unwrap();
+        assert_eq!(parts.len(), 5);
+        assert_eq!(parts[0]["text"], "左边");
+        assert_eq!(
+            parts[1]["image_url"],
+            format!("data:image/png;base64,{}", STANDARD.encode(&png))
+        );
+        assert_eq!(parts[2]["text"], "中间");
+        assert_eq!(parts[3]["type"], "input_image");
+        assert_eq!(parts[4]["text"], "右边");
+        s.append(Kind::User, "再次查看".into())?;
+        let mut turn = s.context();
+        turn.images.prepare(&mut turn.input)?;
+        assert_eq!(turn.images.encoded, 0);
+        assert!(
+            turn.input[0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("read_image id=2")
+        );
+        assert!(turn.images.reread("0").is_err());
+        assert!(turn.images.reread("3").is_err());
+        assert_eq!(turn.images.reread("2")?[0], parts[3]);
+        assert!(Session::new(dir)?.context().images.reread("1").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn failed_batch_and_cancel_remove_drafts() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        fs::write(dir.join("one.png"), b"\x89PNG\r\n\x1a\n")?;
+        fs::write(dir.join("bad.png"), b"not an image")?;
+        assert!(clipboard::pasted(dir, dir, "one.png bad.png".into(), MAX_BYTES).is_err());
+        assert!(clipboard::pasted(dir, dir, "one.png one.png".into(), 10).is_err());
+        assert_eq!(fs::read_dir(dir)?.count(), 2);
+        let mut editor = Editor::default();
+        editor.paste(clipboard::pasted(dir, dir, "one.png".into(), MAX_BYTES)?)?;
+        assert_eq!(fs::read_dir(dir)?.count(), 3);
+        editor.key(Key::Home, false);
+        editor.key(Key::Delete, false);
+        assert_eq!(fs::read_dir(dir)?.count(), 2);
+        assert!(editor.images.is_empty());
+        Ok(())
+    }
 }
