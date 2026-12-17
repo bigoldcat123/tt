@@ -1,0 +1,236 @@
+use anyhow::{Context, Result, bail, ensure};
+use curl::easy::{Easy, List};
+use serde_json::{Value, json};
+use std::{
+    env,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
+
+#[derive(Clone)]
+pub struct Config {
+    pub url: String,
+    pub key: String,
+    pub model: String,
+}
+
+fn endpoint(base: &str) -> String {
+    let base = base.trim_end_matches('/');
+    let base = base
+        .strip_suffix("/chat/completions")
+        .or_else(|| base.strip_suffix("/responses"))
+        .unwrap_or(base);
+    format!("{base}/responses")
+}
+
+impl Config {
+    pub fn load() -> Self {
+        let base =
+            env::var("OPENAI_BASE_URL").unwrap_or_else(|_| "https://api.openai.com/v1".into());
+        Self {
+            url: endpoint(&base),
+            key: env::var("OPENAI_API_KEY").unwrap_or_default(),
+            model: env::var("OPENAI_MODEL").unwrap_or_else(|_| "gpt-5-mini".into()),
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.key.trim().is_empty(),
+            "未设置 OPENAI_API_KEY，请设置后重启"
+        );
+        ensure!(!self.key.contains(char::is_control), "API Key 含有无效字符");
+        ensure!(!self.model.trim().is_empty(), "请设置 OPENAI_MODEL");
+        ensure!(
+            self.url.starts_with("https://") || self.url.starts_with("http://"),
+            "无效的 OPENAI_BASE_URL"
+        );
+        Ok(())
+    }
+
+    pub fn request(
+        &self,
+        input: &[Value],
+        instructions: &str,
+        stop: &AtomicBool,
+        mut delta: impl FnMut(&str),
+    ) -> Result<Vec<Value>> {
+        self.validate()?;
+        let body = serde_json::to_vec(&json!({
+            "model":self.model, "stream":true, "store":false,
+            "instructions":instructions, "input":input, "tools":crate::tools::schema(),
+        }))?;
+        let mut http = Easy::new();
+        http.url(&self.url)?;
+        http.connect_timeout(Duration::from_secs(15))?;
+        http.timeout(Duration::from_secs(240))?;
+        http.progress(true)?;
+        let mut headers = List::new();
+        headers.append("Content-Type: application/json")?;
+        headers.append("Accept: text/event-stream")?;
+        headers.append(&format!("Authorization: Bearer {}", self.key))?;
+        http.http_headers(headers)?;
+        http.post_fields_copy(&body)?;
+        drop(body);
+        let mut stream = Stream::default();
+        let mut failure = None;
+        let result = {
+            let mut transfer = http.transfer();
+            transfer.progress_function(|_, _, _, _| !stop.load(Ordering::Relaxed))?;
+            transfer.write_function(|bytes| {
+                if let Err(e) = stream.feed(bytes, &mut delta) {
+                    failure = Some(e);
+                    return Ok(0);
+                }
+                Ok(bytes.len())
+            })?;
+            transfer.perform()
+        };
+        ensure!(!stop.load(Ordering::Relaxed), "已取消");
+        if let Some(e) = failure {
+            return Err(e);
+        }
+        result.context("请求 Responses API 失败")?;
+        let code = http.response_code()?;
+        if !(200..300).contains(&code) {
+            stream.other.extend_from_slice(&stream.pending);
+            let message = String::from_utf8_lossy(&stream.other);
+            bail!(
+                "HTTP {code}  {}",
+                message.chars().take(420).collect::<String>()
+            );
+        }
+        stream.finish(&mut delta)
+    }
+}
+
+#[derive(Default)]
+struct Stream {
+    pending: Vec<u8>,
+    data: String,
+    other: Vec<u8>,
+    output: Option<Vec<Value>>,
+    received: usize,
+}
+
+impl Stream {
+    fn feed(&mut self, bytes: &[u8], delta: &mut impl FnMut(&str)) -> Result<()> {
+        self.received += bytes.len();
+        ensure!(self.received <= 8 * 1024 * 1024, "响应超过 8 MiB");
+        for chunk in bytes.split_inclusive(|b| *b == b'\n') {
+            self.pending.extend_from_slice(chunk);
+            if !chunk.ends_with(b"\n") {
+                continue;
+            }
+            let line = std::str::from_utf8(&self.pending)?.trim_end_matches(['\r', '\n']);
+            if line.is_empty() && !self.data.is_empty() {
+                let data = std::mem::take(&mut self.data);
+                if data.trim() != "[DONE]" {
+                    self.event(
+                        serde_json::from_str(&data).context("无效的 SSE 数据")?,
+                        delta,
+                    )?;
+                }
+            } else if let Some(value) = line.strip_prefix("data:") {
+                self.data.push_str(value);
+                self.data.push('\n');
+            } else if !["event:", ":", "id:", "retry:"]
+                .iter()
+                .any(|p| line.starts_with(p))
+            {
+                self.other.extend_from_slice(&self.pending);
+            }
+            self.pending.clear();
+        }
+        Ok(())
+    }
+
+    fn event(&mut self, mut event: Value, delta: &mut impl FnMut(&str)) -> Result<()> {
+        match event["type"].as_str().unwrap_or("") {
+            "response.output_text.delta" | "response.refusal.delta" => {
+                if let Some(text) = event["delta"].as_str() {
+                    delta(text);
+                }
+            }
+            "response.completed" => {
+                self.output = Some(output(&mut event["response"])?);
+            }
+            "error" | "response.failed" | "response.incomplete" => {
+                let reason = event
+                    .pointer("/response/error/message")
+                    .or_else(|| event.pointer("/response/incomplete_details/reason"))
+                    .or_else(|| event.get("message"))
+                    .unwrap_or(&event["type"]);
+                bail!("模型请求未完成  {reason}");
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn finish(mut self, delta: &mut impl FnMut(&str)) -> Result<Vec<Value>> {
+        self.feed(b"\n\n", delta)?;
+        if let Some(items) = self.output {
+            return Ok(items);
+        }
+        // Some compatible endpoints ignore stream=true and return a JSON response.
+        if let Ok(mut response) = serde_json::from_slice::<Value>(&self.other) {
+            ensure!(
+                response["status"].as_str().is_none_or(|s| s == "completed"),
+                "模型响应未完成"
+            );
+            return output(&mut response);
+        }
+        bail!("响应流中断，未收到 response.completed")
+    }
+}
+
+fn output(response: &mut Value) -> Result<Vec<Value>> {
+    match response["output"].take() {
+        Value::Array(items) if !items.is_empty() => Ok(items),
+        _ => bail!("Responses API 未返回有效 output"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_responses() {
+        for suffix in ["", "/", "/responses", "/chat/completions/"] {
+            assert_eq!(
+                endpoint(&format!("https://example.test/v1{suffix}")),
+                "https://example.test/v1/responses"
+            );
+        }
+    }
+
+    #[test]
+    fn fragmented_stream() -> Result<()> {
+        let mut stream = Stream::default();
+        let mut text = String::new();
+        let data = "event: response.output_text.delta\r\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"你好\"}\r\n\r\ndata: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\"}]}}\n\n";
+        for chunk in data.as_bytes().chunks(1) {
+            stream.feed(chunk, &mut |s| text.push_str(s))?;
+        }
+        assert_eq!(text, "你好");
+        assert_eq!(stream.finish(&mut |_| {})?[0]["type"], "message");
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_incomplete() {
+        for data in [
+            "data: [DONE]\n\n",
+            "data: {\"type\":\"response.incomplete\"}\n\n",
+        ] {
+            let mut stream = Stream::default();
+            assert!(
+                stream
+                    .feed(data.as_bytes(), &mut |_| {})
+                    .and_then(|_| stream.finish(&mut |_| {}))
+                    .is_err()
+            );
+        }
+    }
+}
