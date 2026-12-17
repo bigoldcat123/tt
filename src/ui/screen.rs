@@ -9,6 +9,10 @@ use crossterm::{
 use std::io::{self, Write};
 use unicode_width::UnicodeWidthChar;
 
+// Request button/wheel reports in SGR format without tracking every pointer movement.
+const ENABLE_WHEEL: &str = "\x1b[?1000h\x1b[?1006h";
+const DISABLE_WHEEL: &str = "\x1b[?1006l\x1b[?1000l";
+
 const AQUA: Color = Color::AnsiValue(80);
 const SOFT: Color = Color::AnsiValue(245);
 const BLUE: Color = Color::AnsiValue(111);
@@ -146,6 +150,7 @@ fn restore() {
         io::stdout(),
         ResetColor,
         Show,
+        Print(DISABLE_WHEEL),
         DisableBracketedPaste,
         LeaveAlternateScreen
     );
@@ -174,6 +179,7 @@ impl Screen {
             io::stdout(),
             EnterAlternateScreen,
             EnableBracketedPaste,
+            Print(ENABLE_WHEEL),
             Hide
         )?;
         Ok(screen)
@@ -269,7 +275,7 @@ impl Screen {
             ));
             if app.job.is_some() {
                 rows.push((AQUA, format!("  ◌  {} …", app.status)));
-                rows.push((SOFT, "  Esc 取消    PgUp/PgDn 滚动".into()));
+                rows.push((SOFT, "  Esc 取消    滚轮或 PgUp/PgDn 滚动".into()));
             } else {
                 cursor = Some(((4 + cx) as u16, (rows.len() + cy - start) as u16));
                 for (i, line) in lines.into_iter().skip(start).take(count).enumerate() {
@@ -281,11 +287,11 @@ impl Screen {
                     }
                 }
                 let hint = if app.scroll > 0 {
-                    "  PgDn 向下滚动   Esc 回到底部"
+                    "  Esc 回到底部   滚轮或 PgDn 向下滚动"
                 } else if width < 62 {
                     "  ^N 新建  ^L 对话  /help"
                 } else {
-                    "  Enter 发送   ^N 新建   ^L 对话   PgUp 历史   /help   ^C 退出"
+                    "  Enter 发送   ^N 新建   ^L 对话   滚轮 历史   /help   ^C 退出"
                 };
                 rows.push((SOFT, hint.into()));
             }

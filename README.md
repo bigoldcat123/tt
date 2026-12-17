@@ -1,6 +1,6 @@
 # tt
 
-用 Rust 写的轻量终端 Agent，面向 macOS 和 Linux。模型通过远程 Responses API 运行。界面用 crossterm，网络使用 libcurl，会话按工作目录保存在本地。空闲时阻塞等待键盘事件，只有执行任务时才启动工作线程。
+用 Rust 写的轻量终端 Agent，面向 macOS 和 Linux。模型通过远程 Responses API 运行。界面用 crossterm，网络使用 libcurl，会话按工作目录保存在本地。空闲时阻塞等待终端输入，只有执行任务时才启动工作线程。
 
 ## 构建和运行
 
@@ -34,7 +34,8 @@ unset OPENAI_API_KEY
 | Ctrl+N 或 `/new` | 新建对话 |
 | Ctrl+L 或 `/sessions` | 打开对话列表，按 ↑↓ 选择、Enter 打开 |
 | `/todo`、`/help` | 查看当前待办、快捷键 |
-| PgUp、PgDn | 滚动历史消息或审批内容 |
+| 鼠标滚轮 | 上下滚动对话历史或审批内容，每次 3 行 |
+| PgUp、PgDn | 按页滚动历史消息或审批内容 |
 | y、n | 允许或拒绝当前操作 |
 | Esc | 停止本轮任务、关闭面板或回到底部 |
 | Ctrl+C、`/quit` | 空闲时退出，任务运行时 Ctrl+C 取消任务 |

@@ -6,14 +6,16 @@ use crate::{
     session::{self, Kind, Session},
 };
 use anyhow::Result;
-use crossterm::event::{self, KeyCode as Key, KeyEvent, KeyEventKind, KeyModifiers as Mods};
+use crossterm::event::{
+    self, KeyCode as Key, KeyEvent, KeyEventKind, KeyModifiers as Mods, MouseEventKind,
+};
 use std::{
     path::PathBuf,
     sync::mpsc::{SyncSender, TryRecvError},
     time::Duration,
 };
 
-const HELP: &str = "  /new         新建独立对话       Ctrl+N\n  /sessions    切换历史对话       Ctrl+L\n  /todo        查看本对话的待办\n  /help        显示快捷键\n  /quit        退出               Ctrl+C\n\n  Enter 发送   Ctrl+J 换行   Ctrl+U 清空输入\n  PgUp / PgDn 滚动   Esc 取消生成或关闭面板";
+const HELP: &str = "  /new         新建独立对话       Ctrl+N\n  /sessions    切换历史对话       Ctrl+L\n  /todo        查看本对话的待办\n  /help        显示快捷键\n  /quit        退出               Ctrl+C\n\n  Enter 发送   Ctrl+J 换行   Ctrl+U 清空输入\n  滚轮或 PgUp / PgDn 滚动   Esc 取消生成或关闭面板";
 
 #[derive(Default)]
 struct Editor {
@@ -217,6 +219,15 @@ impl App {
         Ok(changed)
     }
 
+    // Positive values move down the visible panel. History is indexed from the bottom.
+    fn scroll_by(&mut self, lines: isize) {
+        if let Some(approval) = &mut self.approval {
+            approval.offset = approval.offset.saturating_add_signed(lines);
+        } else {
+            self.scroll = self.scroll.saturating_add_signed(-lines);
+        }
+    }
+
     fn key(&mut self, event: KeyEvent, page: usize) -> Result<bool> {
         let key = event.code;
         let ctrl = event.modifiers.contains(Mods::CONTROL);
@@ -244,6 +255,10 @@ impl App {
             job.cancel();
             self.approval = None;
             self.status = "正在取消".into();
+        } else if key == Key::PageUp {
+            self.scroll_by(-(page as isize));
+        } else if key == Key::PageDown {
+            self.scroll_by(page as isize);
         } else if let Some(a) = &mut self.approval {
             match key {
                 Key::Char(c @ ('y' | 'n')) => {
@@ -252,14 +267,8 @@ impl App {
                 }
                 Key::Down => a.offset += 1,
                 Key::Up => a.offset = a.offset.saturating_sub(1),
-                Key::PageDown => a.offset += page,
-                Key::PageUp => a.offset = a.offset.saturating_sub(page),
                 _ => {}
             }
-        } else if key == Key::PageUp {
-            self.scroll += page;
-        } else if key == Key::PageDown {
-            self.scroll = self.scroll.saturating_sub(page);
         } else if self.job.is_none() {
             match key {
                 _ if cancel => return Ok(true),
@@ -306,6 +315,11 @@ pub fn run(root: PathBuf) -> Result<()> {
                 app.editor
                     .insert(&s.replace("\r\n", "\n").replace('\r', "\n"));
             }
+            event::Event::Mouse(mouse) if app.picker.is_none() => match mouse.kind {
+                MouseEventKind::ScrollUp => app.scroll_by(-3),
+                MouseEventKind::ScrollDown => app.scroll_by(3),
+                _ => continue,
+            },
             event::Event::Resize(..) => screen.reset(),
             _ => continue,
         }

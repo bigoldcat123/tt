@@ -39,6 +39,13 @@ pub struct Session {
     log: File,
 }
 
+impl Drop for Session {
+    fn drop(&mut self) {
+        // A concurrently spawning child can briefly hold a copy of this descriptor.
+        let _ = self.log.unlock();
+    }
+}
+
 pub fn state_dir(root: &Path) -> Result<PathBuf> {
     let base = env::var_os("TT_HOME")
         .map(PathBuf::from)
