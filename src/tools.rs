@@ -59,7 +59,7 @@ pub fn schema() -> Vec<Value> {
         ),
         tool(
             "glob",
-            "Find files by path pattern. Skips .git, target and node_modules.",
+            "Find files by path pattern. Skips .tt, .git, target and node_modules.",
             &[("pattern", "Glob e.g. **/*.rs")],
         ),
         tool(
@@ -153,7 +153,7 @@ fn search(root: &Path, pattern: &str, grep: bool, stop: &AtomicBool) -> Result<S
             e.depth() == 0
                 || !matches!(
                     e.file_name().to_str(),
-                    Some(".git" | "target" | "node_modules")
+                    Some(".tt" | ".git" | "target" | "node_modules")
                 )
         });
     let mut out = String::new();
@@ -328,6 +328,9 @@ pub fn execute(
             let mut result = String::new();
             for entry in fs::read_dir(checked(root, field("path")?, false)?)? {
                 let entry = entry?;
+                if entry.file_name() == ".tt" {
+                    continue;
+                }
                 result.push_str(&entry.file_name().to_string_lossy());
                 if entry.file_type()?.is_dir() {
                     result.push('/');
@@ -387,6 +390,22 @@ pub fn execute(
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn project_discovery_skips_local_state() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let dir = crate::session::state_dir(root.path())?;
+        fs::write(dir.join("123.jsonl"), "secret")?;
+        let stop = AtomicBool::new(false);
+        for (name, args) in [
+            ("list", json!({"path":"."})),
+            ("glob", json!({"pattern":"**/*.jsonl"})),
+            ("grep", json!({"pattern":"secret"})),
+        ] {
+            assert!(execute(root.path(), name, &args, &stop, None)?.is_empty());
+        }
+        Ok(())
+    }
 
     #[test]
     fn files_and_search() -> Result<()> {

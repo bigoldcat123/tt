@@ -97,34 +97,114 @@ impl Drop for Session {
 }
 
 pub fn state_dir(root: &Path) -> Result<PathBuf> {
-    let base = env::var_os("TT_HOME")
-        .map(PathBuf::from)
-        .or_else(|| env::var_os("XDG_STATE_HOME").map(|p| PathBuf::from(p).join("tt")))
-        .or_else(|| env::var_os("HOME").map(|p| PathBuf::from(p).join(".local/state/tt")))
-        .context("请设置 TT_HOME 或 HOME")?;
-    workspace(&base, root)
+    let dir = root.join(".tt");
+    private_dir(&dir).with_context(|| format!("无法打开工作目录的会话目录 {}", dir.display()))?;
+    // This rule hides both the state and the rule itself from Git in any project.
+    match File::create_new(dir.join(".gitignore")) {
+        Ok(mut f) => f.write_all(b"*\n")?,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e.into()),
+    }
+    if !dir.join(".legacy-imported").try_exists()? {
+        let base = env::var_os("TT_HOME")
+            .map(PathBuf::from)
+            .or_else(|| env::var_os("XDG_STATE_HOME").map(|p| PathBuf::from(p).join("tt")))
+            .or_else(|| env::var_os("HOME").map(|p| PathBuf::from(p).join(".local/state/tt")));
+        if let Some(base) = base {
+            import_legacy(&base, root, &dir)?;
+        }
+    }
+    Ok(dir)
 }
 
-fn workspace(base: &Path, root: &Path) -> Result<PathBuf> {
-    // A stable short directory name even for long or non-UTF8 paths.
-    let bytes = root.as_os_str().as_bytes();
-    let id = bytes.iter().fold(0xcbf29ce484222325u64, |h, b| {
-        (h ^ u64::from(*b)).wrapping_mul(0x100000001b3)
-    });
-    let dir = base.join(format!("{id:016x}"));
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&dir)?;
-    let marker = dir.join("workspace");
-    match File::create_new(&marker) {
-        Ok(mut f) => f.write_all(bytes)?,
+pub fn private_dir(dir: &Path) -> Result<()> {
+    match fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            ensure!(fs::read(marker)? == bytes, "工作目录标识冲突");
+            ensure!(
+                dir.symlink_metadata()?.is_dir(),
+                "{} 必须是实际目录，不能是符号链接",
+                dir.display()
+            );
         }
         Err(e) => return Err(e.into()),
     }
-    Ok(dir)
+    Ok(())
+}
+
+fn legacy_dir(base: &Path, root: &Path) -> PathBuf {
+    // The previous layout used the FNV-1a hash of the canonical workspace path.
+    let id = root
+        .as_os_str()
+        .as_bytes()
+        .iter()
+        .fold(0xcbf29ce484222325u64, |h, b| {
+            (h ^ u64::from(*b)).wrapping_mul(0x100000001b3)
+        });
+    base.join(format!("{id:016x}"))
+}
+
+// Publish only complete files. Never replace local changes or remove the originals.
+fn copy_legacy(source: &Path, dir: &Path) -> Result<bool> {
+    let target = dir.join(source.file_name().context("无效的旧数据文件名")?);
+    if target.try_exists()? {
+        return Ok(true);
+    }
+    let mut input = File::open(source)?;
+    match input.try_lock_shared() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => return Ok(false),
+        Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+    }
+    let meta = input.metadata()?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    let bytes = std::io::copy(&mut input, &mut tmp)?;
+    ensure!(bytes == meta.len(), "旧文件复制不完整");
+    tmp.as_file().set_modified(meta.modified()?)?;
+    match tmp.persist_noclobber(target) {
+        Ok(_) => {}
+        Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e.into()),
+    }
+    Ok(true)
+}
+
+fn import_legacy(base: &Path, root: &Path, dir: &Path) -> Result<()> {
+    let old = legacy_dir(base, root);
+    let marker = old.join("workspace");
+    if !marker.try_exists()? || fs::read(marker)? != root.as_os_str().as_bytes() {
+        return Ok(());
+    }
+    let mut complete = true;
+    for entry in fs::read_dir(&old)? {
+        let entry = entry?;
+        let path = entry.path();
+        let kind = entry.file_type()?;
+        if kind.is_file()
+            && (entry.file_name() == "require-approval"
+                || path.extension().is_some_and(|ext| ext == "jsonl"))
+        {
+            complete &= copy_legacy(&path, dir)?;
+        } else if kind.is_dir() && entry.file_name() == "attachments" {
+            let images = dir.join("attachments");
+            private_dir(&images)?;
+            for image in fs::read_dir(path)? {
+                let image = image?;
+                if image.file_type()?.is_file() {
+                    complete &= copy_legacy(&image.path(), &images)?;
+                }
+            }
+        }
+    }
+    // A running legacy instance may still be appending to a locked session.
+    if complete {
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(dir.join(".legacy-imported"))?;
+    }
+    Ok(())
 }
 
 // A marker in the workspace state directory enables per-action approval.
@@ -316,14 +396,86 @@ impl Session {
 mod tests {
     use super::*;
     #[test]
+    fn state_follows_workspace_and_rejects_symlinks() -> Result<()> {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("before");
+        fs::create_dir(&root)?;
+        let dir = state_dir(&root)?;
+        assert_eq!(dir, root.join(".tt"));
+        assert_eq!(dir.metadata()?.permissions().mode() & 0o777, 0o700);
+        assert_eq!(fs::read(dir.join(".gitignore"))?, b"*\n");
+        assert!(!dir.join("workspace").exists());
+        let mut session = Session::new(&dir)?;
+        session.append(Kind::User, "local".into())?;
+        drop(session);
+        let moved = tmp.path().join("after");
+        fs::rename(&root, &moved)?;
+        assert_eq!(Session::resume(&state_dir(&moved)?)?.title, "local");
+        fs::create_dir(&root)?;
+        symlink(moved.join(".tt"), root.join(".tt"))?;
+        assert!(state_dir(&root).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn imports_available_legacy_files_without_overwriting() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("project");
+        fs::create_dir(&root)?;
+        let base = tmp.path().join("old");
+        let old = legacy_dir(&base, &root);
+        fs::create_dir_all(old.join("attachments"))?;
+        fs::write(old.join("workspace"), root.as_os_str().as_bytes())?;
+        fs::write(old.join("attachments/photo.png"), b"photo")?;
+        set_approval(&old, true)?;
+        let mut active = Session::new(&old)?;
+        active.append(Kind::User, "busy".into())?;
+        let locked_name = active.path.file_name().unwrap().to_owned();
+        let mut ready = Session::new(&old)?;
+        ready.append(Kind::User, "ready".into())?;
+        let timestamp = ready.path.metadata()?.modified()?;
+        drop(ready);
+        let local = state_dir(&root)?;
+        import_legacy(&base, &root, &local)?;
+        assert!(!local.join(".legacy-imported").exists());
+        assert!(!local.join(&locked_name).exists());
+        assert!(approval_required(&local)?);
+        assert_eq!(fs::read(local.join("attachments/photo.png"))?, b"photo");
+        assert_eq!(list(&local)?.len(), 1);
+        let mut current = Session::resume(&local)?;
+        assert_eq!(current.path.metadata()?.modified()?, timestamp);
+        current.append(Kind::Assistant, "keep".into())?;
+        drop(current);
+        active.append(Kind::Assistant, "last".into())?;
+        drop(active);
+        import_legacy(&base, &root, &local)?;
+        assert!(local.join(".legacy-imported").exists());
+        assert_eq!(list(&local)?.len(), 2);
+        assert_eq!(list(&old)?.len(), 2);
+        for (path, title) in list(&local)? {
+            let session = Session::load(path)?;
+            assert_eq!(
+                session.history.back().unwrap().display(),
+                if title == "busy" { "last" } else { "keep" }
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn approval_is_opt_in_per_workspace() -> Result<()> {
         let tmp = tempfile::tempdir()?;
-        let a = workspace(tmp.path(), Path::new("/a"))?;
-        let b = workspace(tmp.path(), Path::new("/b"))?;
+        let root_a = tmp.path().join("a");
+        let root_b = tmp.path().join("b");
+        fs::create_dir(&root_a)?;
+        fs::create_dir(&root_b)?;
+        let a = state_dir(&root_a)?;
+        let b = state_dir(&root_b)?;
         assert!(!approval_required(&a)?);
         set_approval(&a, true)?;
         set_approval(&a, true)?;
-        assert!(approval_required(&workspace(tmp.path(), Path::new("/a"))?)?);
+        assert!(approval_required(&state_dir(&root_a)?)?);
         assert!(!approval_required(&b)?);
         assert!(list(&a)?.is_empty());
         set_approval(&a, false)?;
@@ -344,8 +496,12 @@ mod tests {
     #[test]
     fn isolated_and_restored() -> Result<()> {
         let tmp = tempfile::tempdir()?;
-        let a = workspace(tmp.path(), Path::new("/a"))?;
-        let b = workspace(tmp.path(), Path::new("/b"))?;
+        let root_a = tmp.path().join("a");
+        let root_b = tmp.path().join("b");
+        fs::create_dir(&root_a)?;
+        fs::create_dir(&root_b)?;
+        let a = state_dir(&root_a)?;
+        let b = state_dir(&root_b)?;
         let mut one = Session::new(&a)?;
         one.append(Kind::User, "你好".into())?;
         one.append(Kind::Todo, "test".into())?;

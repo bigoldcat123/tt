@@ -95,7 +95,7 @@ impl Draft {
     }
 
     pub fn save(&self, dir: &Path) -> Result<Part> {
-        fs::create_dir_all(dir.join("attachments"))?;
+        crate::session::private_dir(&dir.join("attachments"))?;
         let destination = dir.join(&self.path);
         match fs::hard_link(self.file.path(), &destination) {
             Ok(()) => {}
