@@ -18,7 +18,7 @@ use std::{
     time::Duration,
 };
 
-const HELP: &str = "  /new         新建独立对话       Ctrl+N\n  /sessions    切换历史对话       Ctrl+L\n  /approval    查看工具权限，on 开启确认，off 完全访问\n  /todo        查看本对话的待办\n  /help        显示快捷键\n  /quit        退出               Ctrl+C\n\n  Shift+Tab 切换推理强度（low → medium → high）\n  Ctrl+V 粘贴截图或多张图片   退格删除图片\n  Enter 发送   Ctrl+J 换行   Ctrl+U 清空输入\n  滚轮或 PgUp / PgDn 滚动   Esc 取消生成或关闭面板";
+const HELP: &str = "  /new         新建独立对话       Ctrl+N\n  /sessions    切换历史对话       Ctrl+L\n  /approval    查看工具权限，on 开启确认，off 完全访问\n  /todo        查看本对话的待办\n  /help        显示快捷键\n  /quit        退出               Ctrl+C\n\n  Shift+Tab 切换推理强度（low → medium → high）\n  鼠标左键拖选，松开自动复制\n  Ctrl+V 粘贴截图或多张图片   退格删除图片\n  Enter 发送   Ctrl+J 换行   Ctrl+U 清空输入\n  滚轮或 PgUp / PgDn 滚动   Esc 取消生成或关闭面板";
 
 #[derive(Default)]
 struct Editor {
@@ -443,17 +443,25 @@ pub fn run(root: PathBuf) -> Result<()> {
         }
         match event::read()? {
             event::Event::Key(k) if k.kind != KeyEventKind::Release => {
+                screen.clear_selection();
                 if app.key(k, screen.page())? {
                     break;
                 }
             }
             event::Event::Paste(s) if app.job.is_none() && app.picker.is_none() => {
+                screen.clear_selection();
                 app.paste(Some(s));
             }
-            event::Event::Mouse(mouse) if app.picker.is_none() => match mouse.kind {
-                MouseEventKind::ScrollUp => app.scroll_by(-3),
-                MouseEventKind::ScrollDown => app.scroll_by(3),
-                _ => continue,
+            event::Event::Mouse(mouse) => match mouse.kind {
+                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown if app.picker.is_none() => {
+                    screen.clear_selection();
+                    app.scroll_by(if mouse.kind == MouseEventKind::ScrollUp {
+                        -3
+                    } else {
+                        3
+                    });
+                }
+                _ => screen.mouse(mouse),
             },
             event::Event::Resize(..) => screen.reset(),
             _ => continue,

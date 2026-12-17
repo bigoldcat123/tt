@@ -27,9 +27,9 @@ impl Effort {
 
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Low => "low 🌛",
-            Self::Medium => "medium 🌍",
-            Self::High => "high 🌞",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
         }
     }
 }

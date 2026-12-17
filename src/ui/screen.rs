@@ -2,17 +2,20 @@ use super::{App, Kind};
 use crate::api::Effort;
 use crossterm::{
     cursor::{Hide, MoveTo, Show},
-    event::{DisableBracketedPaste, EnableBracketedPaste},
+    event::{DisableBracketedPaste, EnableBracketedPaste, MouseButton, MouseEvent, MouseEventKind},
     execute, queue,
-    style::{Color, Print, ResetColor, SetForegroundColor},
+    style::{Attribute, Color, Print, ResetColor, SetAttribute, SetForegroundColor},
     terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen},
 };
-use std::io::{self, Write};
+use std::{
+    io::{self, Write},
+    ops::Range,
+};
 use unicode_width::UnicodeWidthChar;
 
-// Request button/wheel reports in SGR format without tracking every pointer movement.
-const ENABLE_WHEEL: &str = "\x1b[?1000h\x1b[?1006h";
-const DISABLE_WHEEL: &str = "\x1b[?1006l\x1b[?1000l";
+// Report drags and wheel events in SGR format, without idle mouse motion.
+const ENABLE_MOUSE: &str = "\x1b[?1002h\x1b[?1006h";
+const DISABLE_MOUSE: &str = "\x1b[?1006l\x1b[?1002l";
 
 const AQUA: Color = Color::AnsiValue(80);
 const SOFT: Color = Color::AnsiValue(245);
@@ -20,7 +23,75 @@ const BLUE: Color = Color::AnsiValue(111);
 const GOLD: Color = Color::AnsiValue(215);
 const GREEN: Color = Color::AnsiValue(114);
 const PLAIN: Color = Color::Reset;
-type Row = (Color, String);
+type Row = (Color, Line);
+type Point = (usize, usize); // row, display column
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Line {
+    text: String,
+    // The prompt and margins are UI decorations. Only hard breaks go on the clipboard.
+    prefix: usize,
+    continued: bool,
+    highlight: Range<usize>,
+}
+
+impl From<String> for Line {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            ..Self::default()
+        }
+    }
+}
+
+impl From<&str> for Line {
+    fn from(text: &str) -> Self {
+        text.to_owned().into()
+    }
+}
+
+impl Line {
+    fn padded(mut self, prefix: &str) -> Self {
+        self.text.insert_str(0, prefix);
+        self.prefix = prefix.len();
+        self
+    }
+
+    fn range(&self, row: usize, start: Point, end: Point) -> Range<usize> {
+        if start == end || row < start.0 || row > end.0 {
+            return 0..0;
+        }
+        let mut col = columns(&self.text[..self.prefix]);
+        let mut first = None;
+        for (i, c) in self.text[self.prefix..].char_indices() {
+            let width = c.width().unwrap_or(0);
+            if width == 0 {
+                continue;
+            }
+            let offset = self.prefix + i;
+            if row == end.0 && col > end.1 {
+                return first.unwrap_or(offset)..offset;
+            }
+            col += width;
+            if row > start.0 || col > start.1 {
+                first.get_or_insert(offset);
+            }
+        }
+        first.unwrap_or(self.text.len())..self.text.len()
+    }
+}
+
+fn selected_text(rows: &[Row], anchor: Point, tip: Point) -> String {
+    let (start, end) = (anchor.min(tip), anchor.max(tip));
+    let mut text = String::new();
+    for (i, (_, line)) in rows.iter().enumerate().take(end.0 + 1).skip(start.0) {
+        if i > start.0 && !line.continued {
+            text.push('\n');
+        }
+        text.push_str(&line.text[line.range(i, start, end)]);
+    }
+    text
+}
 
 fn sanitize(c: char) -> char {
     match c {
@@ -52,8 +123,20 @@ fn columns(text: &str) -> usize {
 
 fn footer(model: &str, effort: Effort, title: &str, path: &str, width: usize) -> String {
     // Keep the effort visible even when the model, title and path need shortening.
+    let icon = match effort {
+        Effort::Low => " 🌛",
+        Effort::Medium => " 🌍",
+        Effort::High => " 🌞",
+    };
     let effort = effort.as_str();
     let available = width - 4 - columns(effort) - 3;
+    // Leave at least 15 columns for the model, title, separator and path.
+    let icon = if available >= 15 + columns(icon) {
+        icon
+    } else {
+        ""
+    };
+    let available = available - columns(icon);
     let left_width = columns(model) + 3 + columns(title);
     let path_budget = (available / 3)
         .max(6)
@@ -82,14 +165,14 @@ fn footer(model: &str, effort: Effort, title: &str, path: &str, width: usize) ->
     };
     let model = shorten(model, budget - columns(title).min(4));
     let title = shorten(title, budget - columns(&model));
-    let left = format!("  {model} · {effort} · {title}");
+    let left = format!("  {model} · {effort}{icon} · {title}");
     let gap = width - columns(&left) - columns(&right);
     format!("{left}{}{right}", " ".repeat(gap))
 }
 
-fn wrap(s: &str, width: usize, pos: usize) -> (Vec<String>, (usize, usize)) {
+fn wrap(s: &str, width: usize, pos: usize) -> (Vec<Line>, (usize, usize)) {
     let mut lines = vec![];
-    let mut current = String::new();
+    let mut current = Line::default();
     let mut col = 0;
     let mut cursor = (0, 0);
     for (i, c) in s.char_indices() {
@@ -100,6 +183,7 @@ fn wrap(s: &str, width: usize, pos: usize) -> (Vec<String>, (usize, usize)) {
         };
         if col + w > width {
             lines.push(std::mem::take(&mut current));
+            current.continued = true;
             col = 0;
         }
         if i == pos {
@@ -109,7 +193,7 @@ fn wrap(s: &str, width: usize, pos: usize) -> (Vec<String>, (usize, usize)) {
             lines.push(std::mem::take(&mut current));
             col = 0;
         } else {
-            current.push(sanitize(c));
+            current.text.push(sanitize(c));
             col += w;
         }
     }
@@ -129,14 +213,14 @@ fn bubble(rows: &mut Vec<Row>, kind: &Kind, s: &str, width: usize) {
         Kind::Notice => ("提示", GOLD, GOLD),
     };
     if matches!(kind, Kind::Tool) {
-        rows.push((color, format!("{label}  {s}")));
+        rows.push((color, format!("{label}  {s}").into()));
         return;
     }
-    rows.push((color, format!("  {label}")));
+    rows.push((color, format!("  {label}").into()));
     for line in wrap(s, width - 5, usize::MAX).0 {
-        rows.push((body, format!("    {line}")));
+        rows.push((body, line.padded("    ")));
     }
-    rows.push((PLAIN, String::new()));
+    rows.push((PLAIN, Line::default()));
 }
 
 fn transcript(app: &mut App, width: usize, height: usize) -> Vec<Row> {
@@ -147,7 +231,7 @@ fn transcript(app: &mut App, width: usize, height: usize) -> Vec<Row> {
             SOFT,
             "  当前目录的文件由各对话共享，聊天记录独立保存。".into(),
         ));
-        rows.push((PLAIN, String::new()));
+        rows.push((PLAIN, Line::default()));
         rows.push((PLAIN, "  试试「看看这个项目，告诉我如何运行」".into()));
         rows.push((SOFT, "  输入 /help 查看命令与快捷键".into()));
     }
@@ -183,6 +267,8 @@ fn transcript(app: &mut App, width: usize, height: usize) -> Vec<Row> {
 
 pub struct Screen {
     previous: Vec<Row>,
+    drag: Option<(Point, Point)>,
+    copy_notice: Option<String>,
     height: usize,
 }
 
@@ -191,7 +277,7 @@ fn restore() {
         io::stdout(),
         ResetColor,
         Show,
-        Print(DISABLE_WHEEL),
+        Print(DISABLE_MOUSE),
         DisableBracketedPaste,
         LeaveAlternateScreen
     );
@@ -214,18 +300,53 @@ impl Screen {
         terminal::enable_raw_mode()?;
         let screen = Self {
             previous: vec![],
+            drag: None,
+            copy_notice: None,
             height: 0,
         };
         execute!(
             io::stdout(),
             EnterAlternateScreen,
             EnableBracketedPaste,
-            Print(ENABLE_WHEEL),
+            Print(ENABLE_MOUSE),
             Hide
         )?;
         Ok(screen)
     }
+    pub fn clear_selection(&mut self) {
+        self.drag = None;
+        self.copy_notice = None;
+    }
+
+    pub fn mouse(&mut self, mouse: MouseEvent) {
+        let point = (mouse.row as usize, mouse.column as usize);
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.copy_notice = None;
+                self.drag = Some((point, point));
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if let Some((_, tip)) = &mut self.drag {
+                    *tip = point;
+                }
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                if let Some((anchor, _)) = self.drag.take() {
+                    let text = selected_text(&self.previous, anchor, point);
+                    if !text.trim().is_empty() {
+                        self.copy_notice = Some(match crate::clipboard::copy(&text) {
+                            Ok(()) => "已复制".into(),
+                            Err(e) => format!("复制失败  {e}"),
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub fn reset(&mut self) {
+        self.clear_selection();
         self.previous.clear();
     }
     pub fn page(&self) -> usize {
@@ -233,6 +354,19 @@ impl Screen {
     }
 
     pub fn render(&mut self, app: &mut App) -> io::Result<()> {
+        // Keep the visible rows fixed during a drag, even as the agent streams.
+        if let Some((a, b)) = self.drag {
+            let mut out = io::BufWriter::new(io::stdout().lock());
+            queue!(out, Hide)?;
+            for (i, (color, line)) in self.previous.iter_mut().enumerate() {
+                let range = line.range(i, a.min(b), a.max(b));
+                if line.highlight != range {
+                    line.highlight = range;
+                    paint(&mut out, i, *color, line)?;
+                }
+            }
+            return out.flush();
+        }
         let (w, h) = terminal::size()?;
         let width = usize::from(w).saturating_sub(1);
         let height = usize::from(h);
@@ -253,7 +387,8 @@ impl Screen {
                     "  工作目录中的对话   {}/{}",
                     picker.index + 1,
                     picker.items.len()
-                ),
+                )
+                .into(),
             ));
             for (i, (path, title)) in picker.items.iter().enumerate().skip(start).take(count) {
                 let marker = if *path == app.session.path {
@@ -266,10 +401,13 @@ impl Screen {
                 } else {
                     (PLAIN, " ")
                 };
-                rows.push((color, format!(" {arrow} {marker}  {}  {title}", i + 1)));
+                rows.push((
+                    color,
+                    format!(" {arrow} {marker}  {}  {title}", i + 1).into(),
+                ));
             }
-            rows.resize(content_height - 2, (PLAIN, String::new()));
-            rows.push((SOFT, "─".repeat(width)));
+            rows.resize(content_height - 2, (PLAIN, Line::default()));
+            rows.push((SOFT, "─".repeat(width).into()));
             rows.push((SOFT, "  ↑↓ 选择    Enter 打开    Esc 返回".into()));
         } else if let Some(a) = &mut app.approval {
             let lines = wrap(&a.preview, width - 3, usize::MAX).0;
@@ -282,17 +420,18 @@ impl Screen {
                     a.offset + 1,
                     (a.offset + count).min(lines.len()),
                     lines.len()
-                ),
+                )
+                .into(),
             ));
             rows.extend(
                 lines
                     .into_iter()
                     .skip(a.offset)
                     .take(count)
-                    .map(|l| (PLAIN, format!("  {l}"))),
+                    .map(|l| (PLAIN, l.padded("  "))),
             );
-            rows.resize(content_height - 2, (PLAIN, String::new()));
-            rows.push((GOLD, "─".repeat(width)));
+            rows.resize(content_height - 2, (PLAIN, Line::default()));
+            rows.push((GOLD, "─".repeat(width).into()));
             rows.push((GOLD, "  y 允许   n 拒绝   ↑↓ 滚动   Esc 取消本轮".into()));
         } else {
             let (display, pos) = app.editor.display();
@@ -305,13 +444,13 @@ impl Screen {
             let start = cy.saturating_sub(count - 1);
             let body = content_height - 1 - count;
             rows.extend(transcript(app, width, body));
-            rows.resize(body, (PLAIN, String::new()));
+            rows.resize(body, (PLAIN, Line::default()));
             rows.push((
                 if app.job.is_some() { AQUA } else { SOFT },
-                "─".repeat(width),
+                "─".repeat(width).into(),
             ));
             if app.job.is_some() {
-                rows.push((AQUA, format!("  ◌  {} …", app.status)));
+                rows.push((AQUA, format!("  ◌  {} …", app.status).into()));
             } else {
                 cursor = Some(((4 + cx) as u16, (rows.len() + cy - start) as u16));
                 for (i, line) in lines.into_iter().skip(start).take(count).enumerate() {
@@ -319,7 +458,7 @@ impl Screen {
                     if app.editor.text.is_empty() {
                         rows.push((SOFT, "  › 输入消息…".into()));
                     } else {
-                        rows.push((PLAIN, format!("{prompt}{line}")));
+                        rows.push((PLAIN, line.padded(prompt)));
                     }
                 }
             }
@@ -329,33 +468,33 @@ impl Screen {
             footer(
                 &app.config.model,
                 app.config.effort,
-                &app.session.title,
+                self.copy_notice.as_deref().unwrap_or(&app.session.title),
                 &app.root.to_string_lossy(),
                 width,
-            ),
+            )
+            .into(),
         ));
         self.draw(rows, cursor, width)
     }
 
-    fn draw(&mut self, rows: Vec<Row>, cursor: Option<(u16, u16)>, width: usize) -> io::Result<()> {
+    fn draw(
+        &mut self,
+        mut rows: Vec<Row>,
+        cursor: Option<(u16, u16)>,
+        width: usize,
+    ) -> io::Result<()> {
         let mut out = io::BufWriter::new(io::stdout().lock());
         queue!(out, Hide)?;
         if self.previous.len() != rows.len() {
             queue!(out, Clear(ClearType::All))?;
             self.reset();
         }
-        for (i, (color, line)) in rows.iter().enumerate() {
-            if self.previous.get(i) == rows.get(i) {
+        for (i, row) in rows.iter_mut().enumerate() {
+            if self.previous.get(i) == Some(row) {
                 continue;
             }
-            queue!(
-                out,
-                MoveTo(0, i as u16),
-                Clear(ClearType::CurrentLine),
-                SetForegroundColor(*color),
-                Print(fit(line, width)),
-                ResetColor
-            )?;
+            row.1.text = fit(&row.1.text, width);
+            paint(&mut out, i, row.0, &row.1)?;
         }
         if let Some((x, y)) = cursor {
             queue!(out, MoveTo(x, y), Show)?;
@@ -365,14 +504,60 @@ impl Screen {
     }
 }
 
+fn paint(out: &mut impl Write, row: usize, color: Color, line: &Line) -> io::Result<()> {
+    queue!(
+        out,
+        MoveTo(0, row as u16),
+        Clear(ClearType::CurrentLine),
+        SetForegroundColor(color)
+    )?;
+    let range = line.highlight.clone();
+    if range.is_empty() {
+        queue!(out, Print(&line.text))?;
+    } else {
+        queue!(
+            out,
+            Print(&line.text[..range.start]),
+            SetAttribute(Attribute::Reverse),
+            Print(&line.text[range.clone()]),
+            SetAttribute(Attribute::NoReverse),
+            Print(&line.text[range.end..])
+        )?;
+    }
+    queue!(out, ResetColor)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selection_preserves_code_and_joins_soft_wraps() {
+        let mut rows = vec![];
+        let code = "abcdefg\n  h\n\n结尾";
+        bubble(&mut rows, &Kind::Assistant, code, 10);
+        // A five-column body wraps the first line into abcde and fg.
+        assert_eq!(selected_text(&rows, (1, 4), (5, 7)), code);
+        assert_eq!(selected_text(&rows, (5, 7), (1, 4)), code);
+        assert_eq!(selected_text(&rows, (1, 6), (2, 4)), "cdef");
+        assert_eq!(selected_text(&rows, (3, 0), (3, 9)), "  h");
+    }
+
+    #[test]
+    fn selection_uses_display_cells_and_ignores_clicks() {
+        let rows = vec![(PLAIN, Line::from("a你e\u{301}b").padded("  › "))];
+        assert_eq!(selected_text(&rows, (0, 6), (0, 7)), "你e\u{301}");
+        assert_eq!(selected_text(&rows, (0, 0), (0, 5)), "a你");
+        assert_eq!(selected_text(&rows, (0, 6), (0, 6)), "");
+        assert_eq!(selected_text(&rows, (0, 9), (0, 50)), "");
+        assert_eq!(selected_text(&rows, (0, 0), (0, 3)), "");
+    }
+
     #[test]
     fn footer_aligns_mixed_width_fields() {
         let path = "/Users/example/开发/项目";
         let line = footer("gpt-5.6", Effort::High, "对话标题", path, 80);
-        assert!(line.starts_with("  gpt-5.6 · high · 对话标题  "));
+        assert!(line.starts_with("  gpt-5.6 · high 🌞 · 对话标题  "));
         assert!(line.ends_with(path));
         assert_eq!(columns(&line), 80);
         for width in 28..80 {
@@ -384,7 +569,9 @@ mod tests {
                 width,
             );
             assert_eq!(columns(&line), width);
-            assert!(line.contains(" · medium · 很") && line.ends_with("/项目"));
+            assert!(
+                line.contains(" · medium") && line.contains(" · 很") && line.ends_with("/项目")
+            );
         }
     }
 
@@ -392,7 +579,16 @@ mod tests {
     fn wide_input_and_terminal_controls() {
         assert_eq!(
             wrap("你好a", 4, 6),
-            (vec!["你好".into(), "a".into()], (0, 1))
+            (
+                vec![
+                    "你好".into(),
+                    Line {
+                        continued: true,
+                        .."a".into()
+                    }
+                ],
+                (0, 1)
+            )
         );
         assert_eq!(fit("好好", 3), "好");
         assert!(!fit("a\x1b[2J", 10).contains('\x1b'));

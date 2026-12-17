@@ -11,6 +11,34 @@ pub enum Paste {
     Images(Vec<Draft>),
 }
 
+pub fn copy(text: &str) -> Result<()> {
+    use std::{io::Write, process::Stdio};
+    #[cfg(target_os = "macos")]
+    let mut cmd = Command::new("/usr/bin/pbcopy");
+    #[cfg(not(target_os = "macos"))]
+    let mut cmd = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        Command::new("wl-copy")
+    } else {
+        let mut cmd = Command::new("xclip");
+        cmd.args(["-selection", "clipboard", "-in"]);
+        cmd
+    };
+    #[cfg(target_os = "macos")]
+    cmd.env("LC_ALL", "en_US.UTF-8");
+    let mut child = cmd
+        .env_remove("OPENAI_API_KEY")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .with_context(|| format!("无法启动 {}", cmd.get_program().to_string_lossy()))?;
+    let written = child.stdin.take().unwrap().write_all(text.as_bytes());
+    let status = child.wait()?;
+    written?;
+    ensure!(status.success(), "无法写入系统剪贴板");
+    Ok(())
+}
+
 fn file(root: &Path, s: &str) -> Option<PathBuf> {
     let path = if let Some(uri) = s.strip_prefix("file://") {
         let local = uri
