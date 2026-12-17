@@ -69,8 +69,11 @@ pub fn schema() -> Vec<Value> {
         ),
         tool(
             "shell",
-            "Execute a non-interactive POSIX shell command in the workspace, timeout 60s.",
-            &[("command", "Command passed to sh -c")],
+            "Run a non-interactive POSIX command from the workspace root. Each call starts there independently. Timeout 60s.",
+            &[(
+                "command",
+                "Pass the command directly to sh -c. Use relative paths and omit cd to the workspace root.",
+            )],
         ),
         tool(
             "web_fetch",
@@ -197,6 +200,29 @@ fn search(root: &Path, pattern: &str, grep: bool, stop: &AtomicBool) -> Result<S
         }
     }
     Ok(clip(&out, LIMIT))
+}
+
+// Match only a literal workspace path. Keep expansions and the command body intact.
+pub fn without_workspace_cd<'a>(root: &Path, command: &'a str) -> Option<&'a str> {
+    let path = root.to_str()?;
+    let blanks = [' ', '\t'];
+    let args = command
+        .trim_start_matches(blanks)
+        .strip_prefix("cd ")?
+        .trim_start_matches(blanks);
+    let rest = match args.chars().next()? {
+        '\'' if !path.contains('\'') => args[1..].strip_prefix(path)?.strip_prefix('\'')?,
+        '"' if !path.contains(['"', '$', '`', '\\']) => {
+            args[1..].strip_prefix(path)?.strip_prefix('"')?
+        }
+        _ => args.strip_prefix(shell_words::quote(path).as_ref())?,
+    };
+    let rest = rest.trim_start_matches(blanks);
+    let body = rest
+        .strip_prefix("&&")
+        .or_else(|| rest.strip_prefix("& "))?
+        .trim_start_matches(blanks);
+    (!body.is_empty() && !body.starts_with(['-', '&', '|', ';', '#'])).then_some(body)
 }
 
 fn shell(root: &Path, command: &str, stop: &AtomicBool) -> Result<String> {
@@ -458,10 +484,47 @@ mod tests {
     }
 
     #[test]
+    fn only_strips_literal_workspace_cd() {
+        let root = Path::new("/tmp/project");
+        for prefix in [
+            "cd /tmp/project && ",
+            "cd '/tmp/project' & ",
+            "cd \"/tmp/project\"&&",
+        ] {
+            let body = "printf '%s' \"$PWD\" && cat 'my file'";
+            assert_eq!(
+                without_workspace_cd(root, &format!("{prefix}{body}")),
+                Some(body)
+            );
+        }
+        for command in [
+            "cd /tmp/project/sub && pwd",
+            "cd /tmp/project2 && pwd",
+            "cd sub && pwd",
+            "cd /tmp/project || exit",
+            "cd /tmp/project &> log",
+            "echo 'cd /tmp/project && pwd'",
+        ] {
+            assert_eq!(without_workspace_cd(root, command), None);
+        }
+        let special = Path::new("/tmp/$USER dir");
+        assert_eq!(
+            without_workspace_cd(special, "cd '/tmp/$USER dir' && pwd"),
+            Some("pwd")
+        );
+        assert_eq!(
+            without_workspace_cd(special, "cd \"/tmp/$USER dir\" && pwd"),
+            None
+        );
+    }
+
+    #[test]
     fn shell_runs_in_workspace_and_caps_output() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let stop = AtomicBool::new(false);
         fs::write(tmp.path().join("test"), "ok")?;
+        fs::create_dir(tmp.path().join("sub"))?;
+        assert!(shell(tmp.path(), "cd sub && pwd", &stop)?.ends_with("/sub\n"));
         let output = shell(tmp.path(), "cat test; echo warning >&2; exit 7", &stop)?;
         assert!(output.contains("7") && output.contains("okwarning"));
         let large = shell(tmp.path(), "yes abc | head -n 20000", &stop)?;
