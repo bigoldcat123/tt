@@ -45,6 +45,44 @@ fn fit(text: &str, width: usize) -> String {
         .collect()
 }
 
+fn columns(text: &str) -> usize {
+    text.chars().map(|c| sanitize(c).width().unwrap_or(0)).sum()
+}
+
+fn footer(model: &str, title: &str, path: &str, width: usize) -> String {
+    // Reserve two columns each for the left margin and the gap between fields.
+    let available = width - 4;
+    let left_width = columns(model) + 3 + columns(title);
+    let path_budget = (available / 3).max(available.saturating_sub(left_width));
+    let mut right = path.to_owned();
+    if columns(path) > path_budget {
+        let mut remaining = path_budget - 1;
+        let mut start = path.len();
+        for (i, c) in path.char_indices().rev() {
+            let size = sanitize(c).width().unwrap_or(0);
+            if size > remaining {
+                break;
+            }
+            remaining -= size;
+            start = i;
+        }
+        right = format!("…{}", &path[start..]);
+    }
+    let budget = available - columns(&right) - 3;
+    let shorten = |s: &str, limit: usize| {
+        if columns(s) > limit {
+            format!("{}…", fit(s, limit - 1))
+        } else {
+            s.to_owned()
+        }
+    };
+    let model = shorten(model, budget - columns(title).min(4));
+    let title = shorten(title, budget - columns(&model));
+    let left = format!("  {model} · {title}");
+    let gap = width - columns(&left) - columns(&right);
+    format!("{left}{}{right}", " ".repeat(gap))
+}
+
 fn wrap(s: &str, width: usize, pos: usize) -> (Vec<String>, (usize, usize)) {
     let mut lines = vec![];
     let mut current = String::new();
@@ -108,7 +146,6 @@ fn transcript(app: &mut App, width: usize, height: usize) -> Vec<Row> {
         rows.push((PLAIN, String::new()));
         rows.push((PLAIN, "  试试「看看这个项目，告诉我如何运行」".into()));
         rows.push((SOFT, "  输入 /help 查看命令与快捷键".into()));
-        rows.push((PLAIN, String::new()));
     }
     if !app.partial.is_empty() {
         bubble(&mut rows, &Kind::Assistant, &app.partial, width);
@@ -199,20 +236,11 @@ impl Screen {
         if height < 9 || width < 28 {
             return self.draw(vec![(GOLD, "请放大终端 (29 × 9)".into())], None, width);
         }
-        let mut rows = vec![
-            (
-                AQUA,
-                format!(
-                    "  tt   /   {}   ·   {}",
-                    app.config.model, app.session.title
-                ),
-            ),
-            (SOFT, format!("  {}", app.root.display())),
-            (SOFT, "─".repeat(width)),
-        ];
+        let content_height = height - 1;
+        let mut rows = Vec::with_capacity(height);
         let mut cursor = None;
         if let Some(picker) = &app.picker {
-            let count = height - 6;
+            let count = content_height - 3;
             let start = (picker.index.saturating_sub(count / 2))
                 .min(picker.items.len().saturating_sub(count));
             rows.push((
@@ -236,12 +264,12 @@ impl Screen {
                 };
                 rows.push((color, format!(" {arrow} {marker}  {}  {title}", i + 1)));
             }
-            rows.resize(height - 2, (PLAIN, String::new()));
+            rows.resize(content_height - 2, (PLAIN, String::new()));
             rows.push((SOFT, "─".repeat(width)));
             rows.push((SOFT, "  ↑↓ 选择    Enter 打开    Esc 返回".into()));
         } else if let Some(a) = &mut app.approval {
             let lines = wrap(&a.preview, width - 3, usize::MAX).0;
-            let count = height - 6;
+            let count = content_height - 3;
             a.offset = a.offset.min(lines.len().saturating_sub(count));
             rows.push((
                 GOLD,
@@ -259,23 +287,26 @@ impl Screen {
                     .take(count)
                     .map(|l| (PLAIN, format!("  {l}"))),
             );
-            rows.resize(height - 2, (PLAIN, String::new()));
+            rows.resize(content_height - 2, (PLAIN, String::new()));
             rows.push((GOLD, "─".repeat(width)));
             rows.push((GOLD, "  y 允许   n 拒绝   ↑↓ 滚动   Esc 取消本轮".into()));
         } else {
             let (lines, (cx, cy)) = wrap(&app.editor.text, width - 5, app.editor.pos);
-            let count = lines.len().min((height - 7).min(5));
+            let count = if app.job.is_some() {
+                1
+            } else {
+                lines.len().min((content_height - 3).min(5))
+            };
             let start = cy.saturating_sub(count - 1);
-            let body = height - 5 - count;
+            let body = content_height - 1 - count;
             rows.extend(transcript(app, width, body));
-            rows.resize(3 + body, (PLAIN, String::new()));
+            rows.resize(body, (PLAIN, String::new()));
             rows.push((
                 if app.job.is_some() { AQUA } else { SOFT },
                 "─".repeat(width),
             ));
             if app.job.is_some() {
                 rows.push((AQUA, format!("  ◌  {} …", app.status)));
-                rows.push((SOFT, "  Esc 取消    滚轮或 PgUp/PgDn 滚动".into()));
             } else {
                 cursor = Some(((4 + cx) as u16, (rows.len() + cy - start) as u16));
                 for (i, line) in lines.into_iter().skip(start).take(count).enumerate() {
@@ -286,16 +317,17 @@ impl Screen {
                         rows.push((PLAIN, format!("{prompt}{line}")));
                     }
                 }
-                let hint = if app.scroll > 0 {
-                    "  Esc 回到底部   滚轮或 PgDn 向下滚动"
-                } else if width < 62 {
-                    "  ^N 新建  ^L 对话  /help"
-                } else {
-                    "  Enter 发送   ^N 新建   ^L 对话   滚轮 历史   /help   ^C 退出"
-                };
-                rows.push((SOFT, hint.into()));
             }
         }
+        rows.push((
+            AQUA,
+            footer(
+                &app.config.model,
+                &app.session.title,
+                &app.root.to_string_lossy(),
+                width,
+            ),
+        ));
         self.draw(rows, cursor, width)
     }
 
@@ -330,6 +362,20 @@ impl Screen {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn footer_aligns_mixed_width_fields() {
+        let path = "/Users/example/开发/项目";
+        let line = footer("gpt-5.6", "对话标题", path, 80);
+        assert!(line.starts_with("  gpt-5.6 · 对话标题  "));
+        assert!(line.ends_with(path));
+        assert_eq!(columns(&line), 80);
+        for width in 28..80 {
+            let line = footer("model-with-a-long-name", "很长的对话标题", path, width);
+            assert_eq!(columns(&line), width);
+            assert!(line.contains(" · 很") && line.ends_with("/项目"));
+        }
+    }
+
     #[test]
     fn wide_input_and_terminal_controls() {
         assert_eq!(
