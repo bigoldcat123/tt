@@ -147,9 +147,11 @@ struct App {
     picker: Option<Picker>,
     approval: Option<Approval>,
     job: Option<Job>,
-    scroll: usize,
+    // None aligns a newly opened list to its first row after wrapping.
+    scroll: Option<usize>,
     partial: String,
     note: String,
+    skill_list: Option<skills::Listing>,
     status: String,
 }
 
@@ -169,20 +171,26 @@ impl App {
             session,
             config,
             note,
+            skill_list: None,
             editor: Editor::default(),
             job: None,
             picker: None,
             approval: None,
-            scroll: 0,
+            scroll: Some(0),
             partial: String::new(),
             status: String::new(),
         })
     }
 
+    fn clear_note(&mut self) {
+        self.note.clear();
+        self.skill_list = None;
+        self.scroll = Some(0);
+    }
+
     fn switch(&mut self, session: Session) {
         self.session = session;
-        self.scroll = 0;
-        self.note.clear();
+        self.clear_note();
         self.editor = Editor::default();
     }
 
@@ -198,11 +206,11 @@ impl App {
             Some(s) => clipboard::pasted(&self.root, &self.dir, s, remaining),
             None => clipboard::system(&self.root, &self.dir, remaining),
         };
+        self.clear_note();
         self.note = match paste.and_then(|paste| self.editor.paste(paste)) {
             Ok(()) => String::new(),
             Err(e) => format!("粘贴失败  {e:#}"),
         };
-        self.scroll = 0;
     }
 
     fn approval_command(&self, command: &str) -> Result<String> {
@@ -222,8 +230,7 @@ impl App {
     }
 
     fn command(&mut self, command: &str) -> Result<bool> {
-        self.note.clear();
-        self.scroll = 0;
+        self.clear_note();
         match command {
             "/new" => {
                 if !self.session.history.is_empty() {
@@ -246,7 +253,13 @@ impl App {
                     .unwrap_or_else(|e| format!("无法访问权限设置  {e}"));
             }
             cmd if cmd.split_whitespace().next() == Some("/skills") => {
-                self.note = skills::list(&self.root, &cmd["/skills".len()..]);
+                let list = skills::list(&self.root, &cmd["/skills".len()..]);
+                if list.items.is_empty() {
+                    self.note = skills::empty_message();
+                } else {
+                    self.skill_list = Some(list);
+                    self.scroll = None;
+                }
             }
             "/todo" => {
                 self.note = if self.session.todo.is_empty() {
@@ -267,8 +280,7 @@ impl App {
     }
 
     fn submit(&mut self) {
-        self.scroll = 0;
-        self.note.clear();
+        self.clear_note();
         let result = (|| -> Result<()> {
             self.config.validate()?;
             let ask = session::approval_required(&self.dir)?;
@@ -356,7 +368,11 @@ impl App {
         if let Some(approval) = &mut self.approval {
             approval.offset = approval.offset.saturating_add_signed(lines);
         } else {
-            self.scroll = self.scroll.saturating_add_signed(-lines);
+            self.scroll = Some(
+                self.scroll
+                    .unwrap_or_default()
+                    .saturating_add_signed(-lines),
+            );
         }
     }
 
@@ -422,8 +438,7 @@ impl App {
                     return self.command(text.trim());
                 }
                 Key::Esc => {
-                    self.note.clear();
-                    self.scroll = 0;
+                    self.clear_note();
                 }
                 _ => self.editor.key(key, ctrl),
             }
@@ -492,7 +507,10 @@ mod tests {
         fs::create_dir_all(&local)?;
         fs::write(local.join("SKILL.md"), "发布步骤")?;
         app.command("/skills release")?;
-        assert!(app.note.contains(".agents/release/SKILL.md"));
+        assert_eq!(
+            app.skill_list.as_ref().unwrap().items[0].path,
+            ".agents/release"
+        );
         let dir = app.root.join("tt/skills/check");
         fs::create_dir_all(&dir)?;
         fs::write(
@@ -501,13 +519,13 @@ mod tests {
         )?;
         for query in ["/skills", "/skills review", "/skills 检查", "/skills check"] {
             app.command(query)?;
-            assert!(
-                app.note
-                    .contains("Review  检查代码  tt/skills/check/SKILL.md")
-            );
-            assert!(!app.note.contains("正文"));
+            let skill = &app.skill_list.as_ref().unwrap().items[0];
+            assert_eq!(skill.name, "Review");
+            assert_eq!(skill.description, "检查代码");
+            assert_eq!(skill.path, "tt/skills/check");
         }
         app.command("/skills missing")?;
+        assert!(app.skill_list.is_none());
         assert!(app.note.contains("未找到"));
         fs::remove_file(dir.join("SKILL.md"))?;
         fs::remove_file(local.join("SKILL.md"))?;

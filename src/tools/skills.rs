@@ -10,10 +10,10 @@ use walkdir::WalkDir;
 const DIRS: [&str; 2] = ["tt/skills", ".agents"];
 
 #[derive(Serialize)]
-pub(super) struct Skill {
-    name: String,
-    description: String,
-    path: String,
+pub struct Skill {
+    pub name: String,
+    pub description: String,
+    pub path: String,
 }
 
 // Stop at the closing delimiter, even when the skill has a large body.
@@ -82,25 +82,42 @@ fn discover(root: &Path) -> impl Iterator<Item = Skill> {
         })
 }
 
-pub fn list(root: &Path, query: &str) -> String {
+pub struct Listing {
+    pub items: Vec<Skill>,
+    pub truncated: bool,
+}
+
+pub fn list(root: &Path, query: &str) -> Listing {
     let query = query.trim().to_lowercase();
-    let mut result = String::new();
+    let mut items = Vec::new();
+    let mut remaining = LIMIT;
     for skill in discover(root) {
-        let row = format!(
-            "{}  {}  {}/SKILL.md\n",
-            skill.name, skill.description, skill.path
-        );
-        if query.is_empty() || row.to_lowercase().contains(&query) {
-            result.push_str(&row);
-            if result.len() >= LIMIT {
-                return clip(&result, LIMIT);
-            }
+        let path = format!("{}/SKILL.md", skill.path);
+        if !query.is_empty()
+            && ![&skill.name, &skill.description, &path]
+                .iter()
+                .any(|s| s.to_lowercase().contains(&query))
+        {
+            continue;
         }
+        let size = skill.name.len() + skill.description.len() + path.len();
+        if size > remaining && !items.is_empty() {
+            return Listing {
+                items,
+                truncated: true,
+            };
+        }
+        remaining = remaining.saturating_sub(size);
+        items.push(skill);
     }
-    if result.is_empty() {
-        return format!("./{} 下未找到匹配的 SKILL.md", DIRS.join("、./"));
+    Listing {
+        items,
+        truncated: false,
     }
-    result
+}
+
+pub fn empty_message() -> String {
+    format!("./{} 下未找到匹配的 SKILL.md", DIRS.join("、./"))
 }
 
 pub(super) fn catalog(root: &Path) -> Vec<Skill> {
@@ -170,9 +187,10 @@ mod tests {
             &file,
             "\u{feff}---\r\nname: 'lint'\r\ndescription: >-\r\n  检查代码\r\n  Rust 项目\r\n---\r\nprivate",
         )?;
-        let row = list(tmp.path(), "rust");
-        assert!(row.contains("lint  检查代码 Rust 项目"));
-        assert!(!row.contains("private"));
+        let results = list(tmp.path(), "rust");
+        assert_eq!(results.items[0].name, "lint");
+        assert_eq!(results.items[0].description, "检查代码 Rust 项目");
+        assert!(list(tmp.path(), "private").items.is_empty());
         fs::write(file, "---\nname: private\n")?;
         assert_eq!(catalog(tmp.path())[0].name, "a");
         Ok(())

@@ -1,4 +1,4 @@
-use super::{App, Kind};
+use super::{App, Kind, skills};
 use crate::api::Effort;
 use crossterm::{
     cursor::{Hide, MoveTo, Show},
@@ -223,6 +223,58 @@ fn bubble(rows: &mut Vec<Row>, kind: &Kind, s: &str, width: usize) {
     rows.push((PLAIN, Line::default()));
 }
 
+// Keep spaces and path separators on soft wraps so selection copies the original text.
+fn skill_field(rows: &mut Vec<Row>, color: Color, text: &str, prefix: &str, width: usize) {
+    let indent = " ".repeat(columns(prefix));
+    let mut line = Line::default();
+    let mut used = 0;
+    for word in text.split_inclusive([' ', '/']) {
+        let size = columns(word);
+        let move_word = used > 0 && used + size > width && size <= width;
+        for (i, c) in word.chars().map(sanitize).enumerate() {
+            let w = c.width().unwrap_or(0);
+            if (i == 0 && move_word) || used + w > width {
+                let pad = if line.continued { &indent } else { prefix };
+                rows.push((color, std::mem::take(&mut line).padded(pad)));
+                line.continued = true;
+                used = 0;
+            }
+            line.text.push(c);
+            used += w;
+        }
+    }
+    if !line.text.is_empty() {
+        let pad = if line.continued { &indent } else { prefix };
+        rows.push((color, line.padded(pad)));
+    }
+}
+
+fn skill_rows(rows: &mut Vec<Row>, list: &skills::Listing, width: usize) {
+    let count = list.items.len();
+    let more = if list.truncated { "+" } else { "" };
+    rows.push((BLUE, format!("  本地 Skills · {count}{more} 项").into()));
+    let digits = count.to_string().len();
+    let indent = " ".repeat(digits + 4);
+    let available = width - indent.len() - 1;
+    for (index, skill) in list.items.iter().enumerate() {
+        rows.push((PLAIN, Line::default()));
+        let prefix = format!("  {:>digits$}. ", index + 1);
+        skill_field(rows, AQUA, &skill.name, &prefix, available);
+        skill_field(rows, PLAIN, &skill.description, &indent, available.min(96));
+        skill_field(
+            rows,
+            SOFT,
+            &format!("{}/SKILL.md", skill.path),
+            &indent,
+            available,
+        );
+    }
+    if list.truncated {
+        rows.push((GOLD, "  结果已截断，请用 /skills 关键词 筛选".into()));
+    }
+    rows.push((PLAIN, Line::default()));
+}
+
 fn transcript(app: &mut App, width: usize, height: usize) -> Vec<Row> {
     let mut rows = vec![];
     if app.session.history.is_empty() {
@@ -238,14 +290,20 @@ fn transcript(app: &mut App, width: usize, height: usize) -> Vec<Row> {
     if !app.partial.is_empty() {
         bubble(&mut rows, &Kind::Assistant, &app.partial, width);
     }
-    if !app.note.is_empty() {
+    let list_start = rows.len();
+    if let Some(list) = &app.skill_list {
+        skill_rows(&mut rows, list, width);
+    } else if !app.note.is_empty() {
         bubble(&mut rows, &Kind::Notice, &app.note, width);
     }
+    let scroll = app
+        .scroll
+        .unwrap_or_else(|| (rows.len() - list_start).saturating_sub(height));
     // Only wrap the visible tail of long conversations.
     let mut chunks = Vec::new();
     let mut len = rows.len();
     for entry in app.session.history.iter().rev() {
-        if len >= height + app.scroll {
+        if len >= height + scroll {
             break;
         }
         let mut chunk = vec![];
@@ -253,8 +311,9 @@ fn transcript(app: &mut App, width: usize, height: usize) -> Vec<Row> {
         len += chunk.len();
         chunks.push(chunk);
     }
-    app.scroll = app.scroll.min(len.saturating_sub(height));
-    let start = len.saturating_sub(height + app.scroll);
+    let scroll = scroll.min(len.saturating_sub(height));
+    app.scroll = Some(scroll);
+    let start = len.saturating_sub(height + scroll);
     chunks
         .into_iter()
         .rev()
@@ -530,6 +589,47 @@ fn paint(out: &mut impl Write, row: usize, color: Color, line: &Line) -> io::Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skills_wrap_by_word_and_copy_without_decoration() {
+        let description = "Migrate React components to Base UI，保留项目结构。";
+        let path = ".agents/skills/migrate-radix-to-base/SKILL.md";
+        let mut rows = vec![];
+        skill_field(&mut rows, AQUA, "migrate", "  1. ", 22);
+        skill_field(&mut rows, PLAIN, description, "     ", 22);
+        skill_field(&mut rows, SOFT, path, "     ", 22);
+        assert_eq!(rows[0].1.text, "  1. migrate");
+        assert_eq!(rows[1].1.text.trim_end(), "     Migrate React");
+        assert!(rows[2].1.text.starts_with("     components "));
+        assert!(rows.iter().all(|(_, line)| columns(&line.text) <= 27));
+        assert_eq!(
+            selected_text(&rows, (0, 0), (rows.len() - 1, 28)),
+            format!("migrate\n{description}\n{path}")
+        );
+    }
+
+    #[test]
+    fn skill_list_opens_at_top_and_scrolls_to_last_path() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut app = App::open(tmp.path().into())?;
+        for name in ["first", "second"] {
+            let dir = tmp.path().join("tt/skills").join(name);
+            std::fs::create_dir_all(&dir)?;
+            std::fs::write(dir.join("SKILL.md"), "# No description")?;
+        }
+        app.command("/skills")?;
+        let top = transcript(&mut app, 48, 5);
+        assert_eq!(top[0].1.text, "  本地 Skills · 2 项");
+        assert_eq!(top[2].0, AQUA);
+        assert_eq!(top[2].1.text, "  1. first");
+        assert_eq!(top[3].0, SOFT);
+        assert_eq!(top[3].1.text, "     tt/skills/first/SKILL.md");
+        assert!(top[4].1.text.is_empty());
+        app.scroll_by(5);
+        let end = transcript(&mut app, 48, 5);
+        assert_eq!(end[3].1.text, "     tt/skills/second/SKILL.md");
+        Ok(())
+    }
 
     #[test]
     fn selection_preserves_code_and_joins_soft_wraps() {
