@@ -53,7 +53,7 @@ unset OPENAI_API_KEY
 
 ## 工作目录中的 skill
 
-tt 只在选定工作目录的 `./tt/skills/` 下递归查找 `SKILL.md`，跳过符号链接。目录不存在时列表为空，不会扫描上级目录、用户目录或全局位置。会话目录 `.tt/` 与 skill 目录分开。
+tt 依次在选定工作目录的 `./tt/skills/` 和 `./.agents/` 下递归查找 `SKILL.md`，包括 `.agents/skills/` 下的文件。缺失的目录和符号链接会跳过。tt 不会向上查找，也不会扫描用户目录或全局位置。
 
 例如，在项目里创建 `tt/skills/review/SKILL.md`，写入以下内容。
 

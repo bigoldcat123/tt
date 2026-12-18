@@ -487,6 +487,12 @@ mod tests {
         let mut app = App::open(tmp.path().into())?;
         app.command("/skills")?;
         assert!(app.note.contains("./tt/skills"));
+        assert!(app.note.contains("./.agents"));
+        let local = app.root.join(".agents/release");
+        fs::create_dir_all(&local)?;
+        fs::write(local.join("SKILL.md"), "发布步骤")?;
+        app.command("/skills release")?;
+        assert!(app.note.contains(".agents/release/SKILL.md"));
         let dir = app.root.join("tt/skills/check");
         fs::create_dir_all(&dir)?;
         fs::write(
@@ -504,6 +510,7 @@ mod tests {
         app.command("/skills missing")?;
         assert!(app.note.contains("未找到"));
         fs::remove_file(dir.join("SKILL.md"))?;
+        fs::remove_file(local.join("SKILL.md"))?;
         app.command("/skills")?;
         assert!(app.note.contains("未找到"));
         assert!(app.job.is_none() && app.session.history.is_empty());

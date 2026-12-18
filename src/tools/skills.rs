@@ -7,7 +7,7 @@ use std::{
 };
 use walkdir::WalkDir;
 
-const DIR: &str = "tt/skills";
+const DIRS: [&str; 2] = ["tt/skills", ".agents"];
 
 #[derive(Serialize)]
 pub(super) struct Skill {
@@ -60,9 +60,8 @@ fn field(header: &str, key: &str) -> Option<String> {
 }
 
 fn discover(root: &Path) -> impl Iterator<Item = Skill> {
-    checked(root, DIR, false)
-        .ok()
-        .into_iter()
+    DIRS.into_iter()
+        .filter_map(move |dir| checked(root, dir, false).ok())
         .flat_map(|dir| {
             WalkDir::new(dir)
                 .follow_root_links(false)
@@ -99,7 +98,7 @@ pub fn list(root: &Path, query: &str) -> String {
         }
     }
     if result.is_empty() {
-        return format!("./{DIR} 下未找到匹配的 SKILL.md");
+        return format!("./{} 下未找到匹配的 SKILL.md", DIRS.join("、./"));
     }
     result
 }
@@ -127,6 +126,7 @@ mod tests {
         let root = tmp.path().join("project");
         for dir in [
             "tt/skills/global",
+            ".agents/skills/global",
             "project/.tt/skills/hidden",
             "project/other",
         ] {
@@ -136,13 +136,15 @@ mod tests {
         }
         assert!(catalog(&root).is_empty());
         assert!(!root.join("tt").exists());
+        assert!(!root.join(".agents").exists());
 
+        symlink(tmp.path().join(".agents"), root.join(".agents"))?;
         symlink(tmp.path().join("tt"), root.join("tt"))?;
         assert!(catalog(&root).is_empty());
         fs::remove_file(root.join("tt"))?;
         fs::create_dir(root.join("tt"))?;
-        let dir = root.join(DIR);
-        symlink(tmp.path().join(DIR), &dir)?;
+        let dir = root.join("tt/skills");
+        symlink(tmp.path().join("tt/skills"), &dir)?;
         assert!(catalog(&root).is_empty());
         fs::remove_file(&dir)?;
 
@@ -161,7 +163,7 @@ mod tests {
     #[test]
     fn metadata_stays_inside_front_matter() -> Result<()> {
         let tmp = tempfile::tempdir()?;
-        let dir = tmp.path().join(DIR).join("a");
+        let dir = tmp.path().join("tt/skills/a");
         fs::create_dir_all(&dir)?;
         let file = dir.join("SKILL.md");
         fs::write(
