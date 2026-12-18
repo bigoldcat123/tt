@@ -23,7 +23,7 @@ export OPENAI_API_KEY
 unset OPENAI_API_KEY
 ```
 
-只向配置的服务发送 Responses 请求。可以传入 API 根地址或完整的 `/responses` 地址。如果填入了 `/chat/completions`，程序会将结尾替换为 `/responses`。模型和网关需要同时支持函数调用、[原生 Shell 的本地模式](https://developers.openai.com/api/docs/guides/tools-shell#local-shell-mode)和[本地 Skills](https://developers.openai.com/api/docs/guides/tools-skills#use-skills-with-local-shell-mode)。tt 不会自动切回旧的自定义 Shell 函数。请选择可信的服务和 HTTPS 地址。
+只向配置的服务发送 Responses 请求。可以传入 API 根地址或完整的 `/responses` 地址。如果填入了 `/chat/completions`，程序会将结尾替换为 `/responses`。所有工具都使用 Responses API 的标准函数调用，模型和网关无需支持原生 Shell 或 Skills。请选择可信的服务和 HTTPS 地址。
 
 ## 操作
 
@@ -67,7 +67,7 @@ description: 审查 Rust 代码改动
 
 输入 `/skills` 查看列表，或用 `/skills rust` 筛选。命令只在本地运行，每次都会重新扫描。文件头可省略，缺少 `name` 时使用所在目录名。
 
-每轮开始时，tt 会刷新列表，通过原生 Shell 工具的 `environment.skills` 发送最多 200 个本地 skill。每项包含名称、简介和工作目录内的相对目录路径，例如 `.agents/skills/review`。可以直接说「用 review 检查这次改动」。tt 不会预先上传 skill 文件包。模型按需读取的文件内容会作为工具结果发给服务并进入对话历史。
+每轮开始时，tt 会刷新列表，将最多 200 个本地 skill 的名称、简介和 `SKILL.md` 相对路径写入请求的 `instructions`。可以直接说「用 review 检查这次改动」。模型通过 `read` 按需读取正文，读取结果会发给服务并进入对话历史。
 
 ## 粘贴图片
 
@@ -103,7 +103,7 @@ TUI 只在内存中保留最近约 192 KiB、最多 300 条显示记录，工具
 
 - 会话文件中的 `turn` 对应事件文件名。每个输入或输出项只需记录一次。请求记录保存参数和 `input_count`，表示该次请求包含的历史项数。图片在本地以附件路径引用，发送时还原成原始图片数据。文件缺失或校验失败时会报错。
 - 终端实时显示流式文本。事件文件只保存完整响应 `response.completed` 和异常事件 `response.failed`、`response.incomplete`、`error`，跳过 `delta` 等中间事件。
-- 回放使用 `response.completed` 中的完整 `output`，再依次追加匹配的 `function_call_output`。旧日志中的流式片段会自动跳过，无需迁移。如果执行中断导致某个调用没有结果，回放时会明确标注执行状态未知。
+- 回放使用 `response.completed` 中的 `output`，再依次追加匹配的 `function_call_output`。旧版原生 Shell 记录会在构建请求时按命令转换为普通函数调用和结果，原始日志保持不变。旧日志中的流式片段会自动跳过。如果执行中断导致某个调用没有结果，回放时会明确标注执行状态未知。
 - 请求设置 `store: false` 并请求返回加密推理数据，实际可用字段取决于模型和网关。
 - 不自动裁剪历史。超过 256 KiB 的输入缓存会临时写入磁盘。长对话的传输量、Token 消耗和费用可能持续增长。若超出模型或网关限制，请用 `/new` 开始新会话。
 - 事件文件可能包含文件内容、命令输出和网页数据。请妥善保护整个 `.tt/`。更换 API 服务后，继续发送会将该会话的完整历史传给新服务。
@@ -114,8 +114,8 @@ TUI 只在内存中保留最近约 192 KiB、最多 300 条显示记录，工具
 
 - `list`、`read`、`glob`、`grep` 在工作目录内自动执行，结果会发给当前模型。不要在含有不应上传的密钥或私密文件的目录运行。搜索跳过 .tt、.git、target、node_modules，未解析 .gitignore。
 - `write`、`edit` 写入文件，edit 要求待替换文本唯一。内置文件工具拒绝绝对路径、上级目录和符号链接。文本文件上限 2 MiB。
-- 原生 `shell_call` 由 tt 在本机按顺序执行。开启确认时每条命令单独审批。每条命令都从工作目录启动新的 `/bin/sh`，可直接使用相对路径，`cd` 只对当前命令生效。**没有操作系统沙箱**，命令拥有当前用户的文件与网络权限，可以访问目录之外的资源。
-- 同一组命令共享 `timeout_ms` 指定的执行时间，最长 60 秒，审批等待时间不计入。tt 按原顺序用 `shell_call_output` 返回每条命令的标准输出、标准错误和退出码或超时状态。超时保留已捕获的输出。服务指定 `max_output_length` 时，整组命令共享该字符额度。
+- `shell` 函数接收字符串参数 `command`。tt 按顺序执行各次调用，开启确认时逐次审批。每次调用都从工作目录启动新的 `/bin/sh`，可直接使用相对路径，`cd` 只对当前命令生效。**没有操作系统沙箱**，命令拥有当前用户的文件与网络权限，可以访问目录之外的资源。
+- 每次 Shell 调用最长执行 60 秒，审批等待时间不计入。tt 通过 `function_call_output` 返回退出状态、标准输出和标准错误，超时会保留已捕获的输出。
 - `web_fetch` 向指定 URL 发起 HTTP(S) GET，最长 20 秒，不跟随重定向。注意检查内网地址。
 - `todo` 更新当前对话的 Markdown 清单。
 - 单轮任务不限制模型请求和工具调用次数。如果模型持续调用工具，费用可能不断增加。按 Esc 或 Ctrl+C 可停止本轮任务，已执行的操作不会回滚。

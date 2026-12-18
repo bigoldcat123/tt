@@ -1,4 +1,4 @@
-pub mod shell;
+mod shell;
 pub mod skills;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -19,7 +19,7 @@ use walkdir::WalkDir;
 const LIMIT: usize = 16 * 1024;
 const MAX_FILE: u64 = 2 * 1024 * 1024;
 
-pub fn schema(root: &Path) -> Vec<Value> {
+pub fn schema() -> Vec<Value> {
     fn tool(name: &str, description: &str, fields: &[(&str, &str)]) -> Value {
         let properties: serde_json::Map<_, _> = fields
             .iter()
@@ -65,7 +65,14 @@ pub fn schema(root: &Path) -> Vec<Value> {
             "Search UTF-8 files up to 2 MiB with regex. Same exclusions as glob.",
             &[("pattern", "Regular expression")],
         ),
-        json!({"type":"shell","environment":{"type":"local","skills":skills::catalog(root)}}),
+        tool(
+            "shell",
+            "Run a non-interactive POSIX command in a fresh /bin/sh from the workspace root. Timeout 60s. Returns exit status, stdout and stderr.",
+            &[(
+                "command",
+                "Pass the command directly to sh -c. Use relative paths and omit cd to the workspace root.",
+            )],
+        ),
         tool(
             "web_fetch",
             "Fetch a URL via HTTP GET, no redirects, up to 16 KiB.",
@@ -267,7 +274,7 @@ pub fn execute(
     };
     ensure!(!stop.load(Ordering::Relaxed), "已取消");
     if let Some(approve) = approve
-        && matches!(name, "write" | "edit" | "web_fetch")
+        && matches!(name, "write" | "edit" | "shell" | "web_fetch")
     {
         let preview = format!("{name}\n{}", serde_json::to_string_pretty(args)?);
         ensure!(
@@ -327,6 +334,7 @@ pub fn execute(
             Ok(format!("已写入 {} 字节", text.len()))
         }
         "glob" | "grep" => search(root, field("pattern")?, name == "grep", stop),
+        "shell" => shell::run(root, field("command")?, stop, Duration::from_secs(60)),
         "web_fetch" => fetch(field("url")?, stop),
         "todo" => {
             let items = field("items")?;
@@ -400,7 +408,7 @@ mod tests {
                 .is_err()
             );
         }
-        for name in ["write", "edit", "web_fetch"] {
+        for name in ["write", "edit", "shell", "web_fetch"] {
             let error = execute(&root, name, &json!({}), &stop, Some(&|_| false)).unwrap_err();
             assert!(error.to_string().contains("拒绝"));
         }

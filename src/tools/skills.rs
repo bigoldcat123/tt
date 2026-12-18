@@ -121,11 +121,12 @@ pub fn empty_message() -> String {
     format!("./{DIR} 下未找到匹配的 SKILL.md")
 }
 
-pub(super) fn catalog(root: &Path) -> Vec<Skill> {
-    // The Responses API accepts up to 200 local skill directories.
+pub fn catalog(root: &Path) -> Vec<Skill> {
+    // Bound metadata in the prompt and give read the exact file path.
     discover(root)
         .take(200)
         .map(|mut skill| {
+            skill.path.push_str("/SKILL.md");
             skill.name = clip(&skill.name, 128);
             skill.description = clip(&skill.description, 512);
             skill
@@ -168,7 +169,7 @@ mod tests {
         symlink(root.join("other/SKILL.md"), dir.join("SKILL.md"))?;
         assert_eq!(
             serde_json::to_value(catalog(&root))?,
-            serde_json::json!([{"name":"review", "description":"", "path":".agents/team/review"}])
+            serde_json::json!([{"name":"review", "description":"", "path":".agents/team/review/SKILL.md"}])
         );
         Ok(())
     }

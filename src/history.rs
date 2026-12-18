@@ -3,7 +3,6 @@
 use crate::{
     images::Images,
     session::{self, Entry, Kind},
-    tools::shell,
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -195,15 +194,33 @@ fn replay(path: &Path, input: &mut Input, images: &mut Images, stop: &AtomicBool
                     .as_array()
                     .context("缺少 output")?;
                 for item in output {
-                    if matches!(item["type"].as_str(), Some("function_call" | "shell_call")) {
+                    if item["type"] == "shell_call" {
+                        // Old journals may group several independent commands in one
+                        // call. Translate only the replayed input, never the journal.
                         let id = item["call_id"].as_str().context("缺少 call_id")?;
-                        let shell = (item["type"] == "shell_call").then(|| {
-                            let action = &item["action"];
-                            let count = action["commands"].as_array().map_or(1, Vec::len).max(1);
-                            let max = action["max_output_length"].as_u64().map(|n| n as usize);
-                            (count, max)
-                        });
-                        pending.push((id.to_owned(), shell));
+                        let commands = item["action"]["commands"]
+                            .as_array()
+                            .context("缺少历史命令")?;
+                        ensure!(!commands.is_empty(), "历史 Shell 调用缺少命令");
+                        let mut ids = Vec::new();
+                        for (i, command) in commands.iter().enumerate() {
+                            let call_id = if i == 0 {
+                                id.to_owned()
+                            } else {
+                                format!("call_tt_{}", input.count)
+                            };
+                            input.push(&json!({
+                                "type":"function_call","name":"shell","call_id":call_id,
+                                "arguments":json!({"command":command}).to_string()
+                            }))?;
+                            ids.push(call_id);
+                        }
+                        pending.push(ids);
+                        continue;
+                    }
+                    if item["type"] == "function_call" {
+                        let id = item["call_id"].as_str().context("缺少 call_id")?;
+                        pending.push(vec![id.to_owned()]);
                     }
                     input.push(item)?;
                 }
@@ -212,11 +229,20 @@ fn replay(path: &Path, input: &mut Input, images: &mut Images, stop: &AtomicBool
                 let id = item["call_id"].as_str().context("工具结果缺少 call_id")?;
                 let pos = pending
                     .iter()
-                    .position(|(s, _)| s == id)
+                    .position(|ids| ids[0] == id)
                     .context("工具结果没有匹配的调用")?;
-                pending.remove(pos);
-                images.expand(&mut item)?;
-                input.push(&item)?;
+                let ids = pending.remove(pos);
+                if item["type"] == "shell_call_output" {
+                    let results = item["output"].as_array().context("缺少历史命令结果")?;
+                    ensure!(results.len() == ids.len(), "历史命令与结果数量不匹配");
+                    for (id, result) in ids.into_iter().zip(results) {
+                        input.push(&json!({"type":"function_call_output","call_id":id,
+                            "output":result.to_string()}))?;
+                    }
+                } else {
+                    images.expand(&mut item)?;
+                    input.push(&item)?;
+                }
             }
             // Ignore legacy deltas, request metadata and failed responses.
             _ => {}
@@ -224,15 +250,9 @@ fn replay(path: &Path, input: &mut Input, images: &mut Images, stop: &AtomicBool
     }
     ensure!(seen_input, "缺少用户输入");
     // A crash or cancellation must not trigger another execution of a side effect.
-    for (id, shell) in pending {
-        let message = "Interrupted. No result was recorded. Execution status unknown. Do not automatically retry.";
-        let output = match shell {
-            Some((count, max)) => {
-                shell::response(&id, max, vec![shell::Output::error(message); count])
-            }
-            None => json!({"type":"function_call_output","call_id":id,"output":message}),
-        };
-        input.push(&output)?;
+    for id in pending.into_iter().flatten() {
+        input.push(&json!({"type":"function_call_output","call_id":id,
+            "output":"Interrupted. No result was recorded. Execution status unknown. Do not automatically retry."}))?;
     }
     Ok(())
 }
@@ -315,30 +335,48 @@ mod tests {
     }
 
     #[test]
-    fn interrupted_shell_reports_unknown_status_for_each_command() -> Result<()> {
-        let tmp = tempfile::tempdir()?;
-        let mut session = Session::new(tmp.path())?;
-        session.append(Kind::User, "shell".into())?;
-        let mut history = History::load(&session.path, &false.into())?;
-        let call = json!({"type":"shell_call","call_id":"unfinished",
-            "action":{"commands":["touch a","touch b"], "max_output_length":1024}});
-        history
-            .journal
-            .event(&json!({"type":"response.completed","response":{"output":[call]}}))?;
-        drop(history);
-        session.append(Kind::User, "next".into())?;
-        let items = History::load(&session.path, &false.into())?.input.items()?;
-        assert_eq!(items[1], call);
-        assert_eq!(items[2]["type"], "shell_call_output");
-        assert_eq!(items[2]["call_id"], "unfinished");
-        assert_eq!(items[2]["max_output_length"], 1024);
-        let results = items[2]["output"].as_array().unwrap();
-        assert_eq!(results.len(), 2);
-        for output in results {
-            assert!(output["stderr"].as_str().unwrap().contains("Interrupted"));
-            assert_eq!(output["outcome"], json!({"type":"exit","exit_code":1}));
+    fn legacy_shell_calls_replay_as_functions() -> Result<()> {
+        for interrupted in [false, true] {
+            let tmp = tempfile::tempdir()?;
+            let mut session = Session::new(tmp.path())?;
+            session.append(Kind::User, "shell".into())?;
+            let mut history = History::load(&session.path, &false.into())?;
+            let commands = ["touch a", "touch b"];
+            let call = json!({"type":"shell_call","call_id":"legacy",
+                "action":{"commands":commands, "max_output_length":1024}});
+            history
+                .journal
+                .event(&json!({"type":"response.completed","response":{"output":[call]}}))?;
+            let results = json!([
+                {"stdout":"one","stderr":"","outcome":{"type":"exit","exit_code":0}},
+                {"stdout":"","stderr":"two","outcome":{"type":"timeout"}}
+            ]);
+            if !interrupted {
+                history.journal.tool(
+                    &json!({"type":"shell_call_output","call_id":"legacy","output":results}),
+                )?;
+            }
+            drop(history);
+            session.append(Kind::User, "next".into())?;
+            let items = History::load(&session.path, &false.into())?.input.items()?;
+            assert_eq!(items[1]["call_id"], "legacy");
+            assert_ne!(items[1]["call_id"], items[2]["call_id"]);
+            for (i, cmd) in commands.iter().enumerate() {
+                let (call, result) = (&items[i + 1], &items[i + 3]);
+                assert_eq!(call["type"], "function_call");
+                assert_eq!(call["name"], "shell");
+                assert_eq!(call["arguments"], json!({"command":cmd}).to_string());
+                assert_eq!(result["type"], "function_call_output");
+                assert_eq!(result["call_id"], call["call_id"]);
+                if interrupted {
+                    assert!(result["output"].as_str().unwrap().contains("Interrupted"));
+                } else {
+                    assert_eq!(result["output"], results[i].to_string());
+                }
+            }
+            assert_eq!(items[5]["content"], "next");
+            assert!(!tmp.path().join("a").exists() && !tmp.path().join("b").exists());
         }
-        assert_eq!(items[3]["content"], "next");
         Ok(())
     }
 

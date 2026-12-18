@@ -1,71 +1,14 @@
 use super::LIMIT;
 use anyhow::{Result, ensure};
-use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
 use std::{
     io::{self, Read},
-    os::{
-        fd::AsRawFd,
-        unix::process::{CommandExt, ExitStatusExt},
-    },
+    os::{fd::AsRawFd, unix::process::CommandExt},
     path::Path,
     process::{Command, Stdio},
     sync::atomic::{AtomicBool, Ordering},
     thread,
     time::{Duration, Instant},
 };
-
-#[derive(Deserialize)]
-pub struct Action<'a> {
-    #[serde(borrow)]
-    pub commands: Vec<&'a str>,
-    pub timeout_ms: Option<u64>,
-    pub max_output_length: Option<usize>,
-}
-
-#[derive(Clone, Serialize)]
-#[serde(tag = "type", rename_all = "lowercase")]
-pub enum Outcome {
-    Exit { exit_code: i32 },
-    Timeout,
-}
-
-#[derive(Clone, Serialize)]
-pub struct Output {
-    stdout: String,
-    stderr: String,
-    pub outcome: Outcome,
-}
-
-impl Output {
-    pub fn error(message: &str) -> Self {
-        Self {
-            stdout: String::new(),
-            stderr: message.into(),
-            outcome: Outcome::Exit { exit_code: 1 },
-        }
-    }
-
-    // The protocol limit counts characters across both streams, not bytes.
-    pub fn limit(&mut self, remaining: &mut usize) {
-        for text in [&mut self.stdout, &mut self.stderr] {
-            if let Some((end, _)) = text.char_indices().nth(*remaining) {
-                text.truncate(end);
-                *remaining = 0;
-            } else {
-                *remaining -= text.chars().count();
-            }
-        }
-    }
-}
-
-pub fn response(id: &str, max_length: Option<usize>, output: Vec<Output>) -> Value {
-    let mut item = json!({"type":"shell_call_output","call_id":id,"output":output});
-    if let Some(max) = max_length {
-        item["max_output_length"] = json!(max);
-    }
-    item
-}
 
 struct Capture {
     reader: io::PipeReader,
@@ -124,15 +67,13 @@ impl Capture {
     }
 }
 
-pub fn run(root: &Path, command: &str, stop: &AtomicBool, timeout: Duration) -> Result<Output> {
+pub(super) fn run(
+    root: &Path,
+    command: &str,
+    stop: &AtomicBool,
+    timeout: Duration,
+) -> Result<String> {
     ensure!(!stop.load(Ordering::Relaxed), "已取消");
-    if timeout.is_zero() {
-        return Ok(Output {
-            stdout: String::new(),
-            stderr: String::new(),
-            outcome: Outcome::Timeout,
-        });
-    }
     let (mut stdout, out) = Capture::pipe()?;
     let (mut stderr, err) = Capture::pipe()?;
     let mut child = Command::new("/bin/sh")
@@ -165,11 +106,7 @@ pub fn run(root: &Path, command: &str, stop: &AtomicBool, timeout: Duration) -> 
         }
     })();
     let outcome = match status {
-        Ok(Some(status)) => Outcome::Exit {
-            exit_code: status
-                .code()
-                .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)),
-        },
+        Ok(Some(status)) => status.to_string(),
         other => {
             // The child leads its process group and hasn't been reaped yet.
             unsafe {
@@ -178,14 +115,12 @@ pub fn run(root: &Path, command: &str, stop: &AtomicBool, timeout: Duration) -> 
             child.wait()?;
             other?;
             ensure!(!stop.load(Ordering::Relaxed), "已取消");
-            Outcome::Timeout
+            "timeout".to_owned()
         }
     };
-    Ok(Output {
-        stdout: stdout.finish(&mut remaining)?,
-        stderr: stderr.finish(&mut remaining)?,
-        outcome,
-    })
+    let stdout = stdout.finish(&mut remaining)?;
+    let stderr = stderr.finish(&mut remaining)?;
+    Ok(format!("{outcome}\nstdout:\n{stdout}\nstderr:\n{stderr}"))
 }
 
 #[cfg(test)]
@@ -198,15 +133,13 @@ mod tests {
         let tmp = tempfile::tempdir()?;
         let run_command = |cmd| run(tmp.path(), cmd, &false.into(), Duration::from_secs(5));
         fs::create_dir(tmp.path().join("sub"))?;
-        assert!(run_command("cd sub && pwd")?.stdout.ends_with("/sub\n"));
+        assert!(run_command("cd sub && pwd")?.contains("/sub\n"));
         let output = run_command("printf ok; printf warning >&2; exit 7")?;
-        assert_eq!(output.stdout, "ok");
-        assert_eq!(output.stderr, "warning");
-        assert!(matches!(output.outcome, Outcome::Exit { exit_code: 7 }));
+        assert_eq!(output, "exit status: 7\nstdout:\nok\nstderr:\nwarning");
         let large = run_command("yes abc | head -n 20000 >&2; yes def | head -n 20000")?;
-        assert!(matches!(large.outcome, Outcome::Exit { exit_code: 0 }));
-        assert!(large.stderr.ends_with("[截断]") && large.stdout.ends_with("[截断]"));
-        assert!(large.stdout.len() + large.stderr.len() < LIMIT + 100);
+        assert!(large.starts_with("exit status: 0"));
+        assert_eq!(large.matches("[截断]").count(), 2);
+        assert!(large.len() < LIMIT + 100);
         Ok(())
     }
 
@@ -218,13 +151,7 @@ mod tests {
             &false.into(),
             Duration::from_millis(200),
         )?;
-        let item = response("t", None, vec![output]);
-        assert_eq!(
-            item,
-            json!({"type":"shell_call_output","call_id":"t","output":[
-                {"stdout":"started","stderr":"wait","outcome":{"type":"timeout"}}
-            ]})
-        );
+        assert_eq!(output, "timeout\nstdout:\nstarted\nstderr:\nwait");
         Ok(())
     }
 
