@@ -82,6 +82,7 @@ impl Config {
         input: &mut Input,
         journal: &mut Journal,
         instructions: &str,
+        tools: &[Value],
         stop: &AtomicBool,
         mut delta: impl FnMut(&str),
     ) -> Result<Vec<Value>> {
@@ -90,7 +91,7 @@ impl Config {
             "model":self.model,"stream":true,"store":false,
             "reasoning":{"effort":self.effort.as_str()},
             "include":["reasoning.encrypted_content"],
-            "instructions":instructions,"tools":crate::tools::schema()
+            "instructions":instructions,"tools":tools
         });
         journal.request(&options, input.count)?;
         let (length, mut payload) = input.payload(&options)?;

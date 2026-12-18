@@ -23,7 +23,7 @@ export OPENAI_API_KEY
 unset OPENAI_API_KEY
 ```
 
-只向配置的服务发送 Responses 请求。可以传入 API 根地址或完整的 `/responses` 地址。如果填入了 `/chat/completions`，程序会将结尾替换为 `/responses`。网关需要支持 Responses 工具调用。请选择可信的服务和 HTTPS 地址。
+只向配置的服务发送 Responses 请求。可以传入 API 根地址或完整的 `/responses` 地址。如果填入了 `/chat/completions`，程序会将结尾替换为 `/responses`。模型和网关需要同时支持函数调用、[原生 Shell 的本地模式](https://developers.openai.com/api/docs/guides/tools-shell#local-shell-mode)和[本地 Skills](https://developers.openai.com/api/docs/guides/tools-skills#use-skills-with-local-shell-mode)。tt 不会自动切回旧的自定义 Shell 函数。请选择可信的服务和 HTTPS 地址。
 
 ## 操作
 
@@ -37,6 +37,7 @@ unset OPENAI_API_KEY
 | ←、→、Home、End、Ctrl+U | 编辑、跳转到开头或末尾、清空输入 |
 | Ctrl+N 或 `/new` | 新建对话 |
 | Ctrl+L 或 `/sessions` | 打开对话列表，按 ↑↓ 选择、Enter 打开 |
+| `/skills [关键词]` | 列出当前工作目录的 skill，按名称、简介或路径筛选 |
 | `/todo`、`/help` | 查看当前待办、快捷键 |
 | 鼠标滚轮 | 上下滚动对话历史或审批内容，每次 3 行 |
 | PgUp、PgDn | 按页滚动历史消息或审批内容 |
@@ -49,6 +50,24 @@ unset OPENAI_API_KEY
 启动时推理强度默认为 `medium`（中等）。空闲时按 Shift+Tab 按 `low`（低）→ `medium`（中等）→ `high`（高）→ `low` 循环切换。切换对话时保留当前档位，重启后恢复默认值。每轮任务的所有请求都通过 `reasoning.effort` 发送该档位，请使用支持相应档位的模型和网关。
 
 拖选可跨行或反向进行。复制时保留原文换行和缩进，自动拼接终端折行的内容。单击或仅选中空白不会覆盖剪贴板。macOS 使用系统自带的 `pbcopy`，Linux 的 Wayland 需安装 wl-clipboard，X11 需安装 xclip。远程运行时使用运行 tt 的机器上的剪贴板。
+
+## 工作目录中的 skill
+
+tt 只在选定工作目录的 `./tt/skills/` 下递归查找 `SKILL.md`，跳过符号链接。目录不存在时列表为空，不会扫描上级目录、用户目录或全局位置。会话目录 `.tt/` 与 skill 目录分开。
+
+例如，在项目里创建 `tt/skills/review/SKILL.md`，写入以下内容。
+
+```markdown
+---
+name: review
+description: 审查 Rust 代码改动
+---
+先检查修改涉及的边界条件，再列出缺少的测试。
+```
+
+输入 `/skills` 查看列表，或用 `/skills rust` 筛选。命令只在本地运行，每次都会重新扫描。文件头可省略，缺少 `name` 时使用所在目录名。
+
+每轮开始时，tt 会刷新列表，通过原生 Shell 工具的 `environment.skills` 发送最多 200 个本地 skill。每项包含名称、简介和工作目录内的相对目录路径，例如 `tt/skills/review`。可以直接说「用 review 检查这次改动」。tt 不会预先上传 skill 文件包。模型按需读取的文件内容会作为工具结果发给服务并进入对话历史。
 
 ## 粘贴图片
 
@@ -74,7 +93,7 @@ unset OPENAI_API_KEY
 | `.tt/require-approval` | 开启工具确认时存在 |
 | `.tt/.gitignore` | 默认忽略目录内的所有文件，避免误提交到 Git |
 
-当前开发版本只使用工作目录中的 `.tt/`。只有带轮次编号的会话和空白会话会出现在列表中。请将会话、事件和附件一起保留。
+会话数据只保存在工作目录中的 `.tt/`。只有带轮次编号的会话和空白会话会出现在列表中。请将会话、事件和附件一起保留。
 
 会话和图片未加密。复制、打包或同步项目时，请留意是否包含 `.tt/`。内置的目录列表和搜索默认跳过此目录，明确指定文件路径和 Shell 命令仍可访问它。
 
@@ -95,7 +114,8 @@ TUI 只在内存中保留最近约 192 KiB、最多 300 条显示记录，工具
 
 - `list`、`read`、`glob`、`grep` 在工作目录内自动执行，结果会发给当前模型。不要在含有不应上传的密钥或私密文件的目录运行。搜索跳过 .tt、.git、target、node_modules，未解析 .gitignore。
 - `write`、`edit` 写入文件，edit 要求待替换文本唯一。内置文件工具拒绝绝对路径、上级目录和符号链接。文本文件上限 2 MiB。
-- `shell` 每次都在 tt 选定的工作目录中启动新的 `/bin/sh`，超时 60 秒。可直接使用相对路径。命令中的 `cd` 只对本次调用生效。**没有操作系统沙箱**，命令拥有当前用户的文件与网络权限，可以访问目录之外的资源。
+- 原生 `shell_call` 由 tt 在本机按顺序执行。开启确认时每条命令单独审批。每条命令都从工作目录启动新的 `/bin/sh`，可直接使用相对路径，`cd` 只对当前命令生效。**没有操作系统沙箱**，命令拥有当前用户的文件与网络权限，可以访问目录之外的资源。
+- 同一组命令共享 `timeout_ms` 指定的执行时间，最长 60 秒，审批等待时间不计入。tt 按原顺序用 `shell_call_output` 返回每条命令的标准输出、标准错误和退出码或超时状态。超时保留已捕获的输出。服务指定 `max_output_length` 时，整组命令共享该字符额度。
 - `web_fetch` 向指定 URL 发起 HTTP(S) GET，最长 20 秒，不跟随重定向。注意检查内网地址。
 - `todo` 更新当前对话的 Markdown 清单。
 - 单轮任务不限制模型请求和工具调用次数。如果模型持续调用工具，费用可能不断增加。按 Esc 或 Ctrl+C 可停止本轮任务，已执行的操作不会回滚。

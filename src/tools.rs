@@ -1,3 +1,6 @@
+pub mod shell;
+pub mod skills;
+
 use anyhow::{Context, Result, bail, ensure};
 use curl::easy::Easy;
 use glob::{MatchOptions, Pattern};
@@ -6,14 +9,9 @@ use serde_json::{Value, json};
 use std::{
     fs::{self, File},
     io::{self, Read, Write},
-    os::{
-        fd::AsRawFd,
-        unix::{fs::MetadataExt, process::CommandExt},
-    },
+    os::unix::fs::MetadataExt,
     path::{Component, Path, PathBuf},
-    process::{Command, Stdio},
     sync::atomic::{AtomicBool, Ordering},
-    thread,
     time::{Duration, Instant},
 };
 use walkdir::WalkDir;
@@ -21,7 +19,7 @@ use walkdir::WalkDir;
 const LIMIT: usize = 16 * 1024;
 const MAX_FILE: u64 = 2 * 1024 * 1024;
 
-pub fn schema() -> Vec<Value> {
+pub fn schema(root: &Path) -> Vec<Value> {
     fn tool(name: &str, description: &str, fields: &[(&str, &str)]) -> Value {
         let properties: serde_json::Map<_, _> = fields
             .iter()
@@ -67,14 +65,7 @@ pub fn schema() -> Vec<Value> {
             "Search UTF-8 files up to 2 MiB with regex. Same exclusions as glob.",
             &[("pattern", "Regular expression")],
         ),
-        tool(
-            "shell",
-            "Run a non-interactive POSIX command from the workspace root. Each call starts there independently. Timeout 60s.",
-            &[(
-                "command",
-                "Pass the command directly to sh -c. Use relative paths and omit cd to the workspace root.",
-            )],
-        ),
+        json!({"type":"shell","environment":{"type":"local","skills":skills::catalog(root)}}),
         tool(
             "web_fetch",
             "Fetch a URL via HTTP GET, no redirects, up to 16 KiB.",
@@ -113,14 +104,18 @@ fn checked(root: &Path, name: &str, create: bool) -> Result<PathBuf> {
     Ok(p)
 }
 
-fn load(p: &Path) -> Result<String> {
+fn open_text(p: &Path) -> Result<File> {
     let meta = p.symlink_metadata()?;
     ensure!(
         meta.is_file() && meta.len() <= MAX_FILE,
         "只支持 2 MiB 以内的普通文件"
     );
+    Ok(File::open(p)?)
+}
+
+fn load(p: &Path) -> Result<String> {
     let mut s = String::new();
-    File::open(p)?.take(MAX_FILE + 1).read_to_string(&mut s)?;
+    open_text(p)?.take(MAX_FILE + 1).read_to_string(&mut s)?;
     ensure!(s.len() as u64 <= MAX_FILE, "文件过大");
     Ok(s)
 }
@@ -225,75 +220,6 @@ pub fn without_workspace_cd<'a>(root: &Path, command: &'a str) -> Option<&'a str
     (!body.is_empty() && !body.starts_with(['-', '&', '|', ';', '#'])).then_some(body)
 }
 
-fn shell(root: &Path, command: &str, stop: &AtomicBool) -> Result<String> {
-    let (mut reader, writer) = io::pipe()?;
-    let fd = reader.as_raw_fd();
-    // The pipe is owned here. Nonblocking reads keep cancellation responsive even
-    // when a subprocess is silent or produces more output than the pipe holds.
-    if unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
-        return Err(io::Error::last_os_error().into());
-    }
-    let mut child = Command::new("/bin/sh")
-        .args(["-c", command])
-        .current_dir(root)
-        .env_remove("OPENAI_API_KEY")
-        .env_remove("OPENAI_BASE_URL")
-        .process_group(0)
-        .stdin(Stdio::null())
-        .stdout(writer.try_clone()?)
-        .stderr(writer)
-        .spawn()?;
-    let start = Instant::now();
-    let mut bytes = Vec::new();
-    let mut buf = [0u8; 8192];
-    let mut truncated = false;
-    let status = loop {
-        if stop.load(Ordering::Relaxed) || start.elapsed() >= Duration::from_secs(60) {
-            // The child leads its own process group and has not been reaped yet.
-            unsafe {
-                libc::kill(-(child.id() as i32), libc::SIGKILL);
-            }
-            child.wait()?;
-            bail!("命令已取消或超时");
-        }
-        match reader.read(&mut buf) {
-            Ok(n) if n > 0 => {
-                let keep = n.min(LIMIT - bytes.len());
-                bytes.extend_from_slice(&buf[..keep]);
-                truncated |= n > keep;
-                continue;
-            }
-            Err(e)
-                if e.kind() != io::ErrorKind::WouldBlock
-                    && e.kind() != io::ErrorKind::Interrupted =>
-            {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(e.into());
-            }
-            _ => {}
-        }
-        if let Some(status) = child.try_wait()? {
-            break status;
-        }
-        thread::sleep(Duration::from_millis(20));
-    };
-    // Drain bytes written between the final nonblocking read and process exit.
-    while let Ok(n @ 1..) = reader.read(&mut buf) {
-        let keep = n.min(LIMIT - bytes.len());
-        bytes.extend_from_slice(&buf[..keep]);
-        truncated |= n > keep;
-        if truncated {
-            break;
-        }
-    }
-    Ok(format!(
-        "{status}\n{}{}",
-        String::from_utf8_lossy(&bytes),
-        if truncated { "… [截断]" } else { "" }
-    ))
-}
-
 fn fetch(url: &str, stop: &AtomicBool) -> Result<String> {
     ensure!(
         url.starts_with("https://") || url.starts_with("http://"),
@@ -341,7 +267,7 @@ pub fn execute(
     };
     ensure!(!stop.load(Ordering::Relaxed), "已取消");
     if let Some(approve) = approve
-        && matches!(name, "write" | "edit" | "shell" | "web_fetch")
+        && matches!(name, "write" | "edit" | "web_fetch")
     {
         let preview = format!("{name}\n{}", serde_json::to_string_pretty(args)?);
         ensure!(
@@ -401,7 +327,6 @@ pub fn execute(
             Ok(format!("已写入 {} 字节", text.len()))
         }
         "glob" | "grep" => search(root, field("pattern")?, name == "grep", stop),
-        "shell" => shell(root, field("command")?, stop),
         "web_fetch" => fetch(field("url")?, stop),
         "todo" => {
             let items = field("items")?;
@@ -415,7 +340,7 @@ pub fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::symlink;
+    use std::{os::unix::fs::symlink, thread};
 
     #[test]
     fn project_discovery_skips_local_state() -> Result<()> {
@@ -475,7 +400,7 @@ mod tests {
                 .is_err()
             );
         }
-        for name in ["shell", "write", "edit", "web_fetch"] {
+        for name in ["write", "edit", "web_fetch"] {
             let error = execute(&root, name, &json!({}), &stop, Some(&|_| false)).unwrap_err();
             assert!(error.to_string().contains("拒绝"));
         }
@@ -516,32 +441,6 @@ mod tests {
             without_workspace_cd(special, "cd \"/tmp/$USER dir\" && pwd"),
             None
         );
-    }
-
-    #[test]
-    fn shell_runs_in_workspace_and_caps_output() -> Result<()> {
-        let tmp = tempfile::tempdir()?;
-        let stop = AtomicBool::new(false);
-        fs::write(tmp.path().join("test"), "ok")?;
-        fs::create_dir(tmp.path().join("sub"))?;
-        assert!(shell(tmp.path(), "cd sub && pwd", &stop)?.ends_with("/sub\n"));
-        let output = shell(tmp.path(), "cat test; echo warning >&2; exit 7", &stop)?;
-        assert!(output.contains("7") && output.contains("okwarning"));
-        let large = shell(tmp.path(), "yes abc | head -n 20000", &stop)?;
-        assert!(large.ends_with("[截断]") && large.len() < LIMIT + 100);
-        Ok(())
-    }
-
-    #[test]
-    fn cancel_running_shell() {
-        let stop = AtomicBool::new(false);
-        thread::scope(|s| {
-            s.spawn(|| {
-                thread::sleep(Duration::from_millis(100));
-                stop.store(true, Ordering::Relaxed);
-            });
-            assert!(shell(Path::new("."), "sleep 5", &stop).is_err());
-        });
     }
 
     #[test]

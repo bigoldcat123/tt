@@ -3,6 +3,7 @@
 use crate::{
     images::Images,
     session::{self, Entry, Kind},
+    tools::shell,
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -194,8 +195,15 @@ fn replay(path: &Path, input: &mut Input, images: &mut Images, stop: &AtomicBool
                     .as_array()
                     .context("缺少 output")?;
                 for item in output {
-                    if item["type"] == "function_call" {
-                        pending.push(item["call_id"].as_str().context("缺少 call_id")?.to_owned());
+                    if matches!(item["type"].as_str(), Some("function_call" | "shell_call")) {
+                        let id = item["call_id"].as_str().context("缺少 call_id")?;
+                        let shell = (item["type"] == "shell_call").then(|| {
+                            let action = &item["action"];
+                            let count = action["commands"].as_array().map_or(1, Vec::len).max(1);
+                            let max = action["max_output_length"].as_u64().map(|n| n as usize);
+                            (count, max)
+                        });
+                        pending.push((id.to_owned(), shell));
                     }
                     input.push(item)?;
                 }
@@ -204,7 +212,7 @@ fn replay(path: &Path, input: &mut Input, images: &mut Images, stop: &AtomicBool
                 let id = item["call_id"].as_str().context("工具结果缺少 call_id")?;
                 let pos = pending
                     .iter()
-                    .position(|s| s == id)
+                    .position(|(s, _)| s == id)
                     .context("工具结果没有匹配的调用")?;
                 pending.remove(pos);
                 images.expand(&mut item)?;
@@ -216,9 +224,15 @@ fn replay(path: &Path, input: &mut Input, images: &mut Images, stop: &AtomicBool
     }
     ensure!(seen_input, "缺少用户输入");
     // A crash or cancellation must not trigger another execution of a side effect.
-    for id in pending {
-        input.push(&json!({"type":"function_call_output","call_id":id,
-            "output":"Interrupted. No result was recorded. Execution status unknown; do not automatically retry."}))?;
+    for (id, shell) in pending {
+        let message = "Interrupted. No result was recorded. Execution status unknown. Do not automatically retry.";
+        let output = match shell {
+            Some((count, max)) => {
+                shell::response(&id, max, vec![shell::Output::error(message); count])
+            }
+            None => json!({"type":"function_call_output","call_id":id,"output":message}),
+        };
+        input.push(&output)?;
     }
     Ok(())
 }
@@ -297,6 +311,34 @@ mod tests {
         assert_eq!(items[1], reasoning);
         assert_eq!(items[2], message);
         assert!(items[322]["content"].as_str().unwrap().starts_with("319 "));
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_shell_reports_unknown_status_for_each_command() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut session = Session::new(tmp.path())?;
+        session.append(Kind::User, "shell".into())?;
+        let mut history = History::load(&session.path, &false.into())?;
+        let call = json!({"type":"shell_call","call_id":"unfinished",
+            "action":{"commands":["touch a","touch b"], "max_output_length":1024}});
+        history
+            .journal
+            .event(&json!({"type":"response.completed","response":{"output":[call]}}))?;
+        drop(history);
+        session.append(Kind::User, "next".into())?;
+        let items = History::load(&session.path, &false.into())?.input.items()?;
+        assert_eq!(items[1], call);
+        assert_eq!(items[2]["type"], "shell_call_output");
+        assert_eq!(items[2]["call_id"], "unfinished");
+        assert_eq!(items[2]["max_output_length"], 1024);
+        let results = items[2]["output"].as_array().unwrap();
+        assert_eq!(results.len(), 2);
+        for output in results {
+            assert!(output["stderr"].as_str().unwrap().contains("Interrupted"));
+            assert_eq!(output["outcome"], json!({"type":"exit","exit_code":1}));
+        }
+        assert_eq!(items[3]["content"], "next");
         Ok(())
     }
 

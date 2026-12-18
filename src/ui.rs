@@ -6,6 +6,7 @@ use crate::{
     clipboard::{self, Paste},
     images::{Draft, MARK, MAX_BYTES, MAX_COUNT, Part},
     session::{self, Kind, Session},
+    tools::skills,
 };
 use anyhow::{Result, ensure};
 use crossterm::event::{
@@ -18,7 +19,7 @@ use std::{
     time::Duration,
 };
 
-const HELP: &str = "  /new         新建独立对话       Ctrl+N\n  /sessions    切换历史对话       Ctrl+L\n  /approval    查看工具权限，on 开启确认，off 完全访问\n  /todo        查看本对话的待办\n  /help        显示快捷键\n  /quit        退出               Ctrl+C\n\n  Shift+Tab 切换推理强度（low → medium → high）\n  鼠标左键拖选，松开自动复制\n  Ctrl+V 粘贴截图或多张图片   退格删除图片\n  Enter 发送   Ctrl+J 换行   Ctrl+U 清空输入\n  滚轮或 PgUp / PgDn 滚动   Esc 取消生成或关闭面板";
+const HELP: &str = "  /new         新建独立对话       Ctrl+N\n  /sessions    切换历史对话       Ctrl+L\n  /approval    查看工具权限，on 开启确认，off 完全访问\n  /skills      列出工作目录的 skill，可加关键词查找\n  /todo        查看本对话的待办\n  /help        显示快捷键\n  /quit        退出               Ctrl+C\n\n  Shift+Tab 切换推理强度（low → medium → high）\n  鼠标左键拖选，松开自动复制\n  Ctrl+V 粘贴截图或多张图片   退格删除图片\n  Enter 发送   Ctrl+J 换行   Ctrl+U 清空输入\n  滚轮或 PgUp / PgDn 滚动   Esc 取消生成或关闭面板";
 
 #[derive(Default)]
 struct Editor {
@@ -243,6 +244,9 @@ impl App {
                 self.note = self
                     .approval_command(cmd)
                     .unwrap_or_else(|e| format!("无法访问权限设置  {e}"));
+            }
+            cmd if cmd.split_whitespace().next() == Some("/skills") => {
+                self.note = skills::list(&self.root, &cmd["/skills".len()..]);
             }
             "/todo" => {
                 self.note = if self.session.todo.is_empty() {
@@ -476,6 +480,35 @@ mod tests {
     use super::*;
     use base64::{Engine, engine::general_purpose::STANDARD};
     use std::fs;
+
+    #[test]
+    fn skills_command_searches_locally_and_refreshes() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut app = App::open(tmp.path().into())?;
+        app.command("/skills")?;
+        assert!(app.note.contains("./tt/skills"));
+        let dir = app.root.join("tt/skills/check");
+        fs::create_dir_all(&dir)?;
+        fs::write(
+            dir.join("SKILL.md"),
+            "---\nname: Review\ndescription: 检查代码\n---\n正文",
+        )?;
+        for query in ["/skills", "/skills review", "/skills 检查", "/skills check"] {
+            app.command(query)?;
+            assert!(
+                app.note
+                    .contains("Review  检查代码  tt/skills/check/SKILL.md")
+            );
+            assert!(!app.note.contains("正文"));
+        }
+        app.command("/skills missing")?;
+        assert!(app.note.contains("未找到"));
+        fs::remove_file(dir.join("SKILL.md"))?;
+        app.command("/skills")?;
+        assert!(app.note.contains("未找到"));
+        assert!(app.job.is_none() && app.session.history.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn shift_tab_cycles_effort_without_changing_draft() -> Result<()> {
