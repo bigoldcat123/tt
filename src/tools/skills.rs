@@ -7,7 +7,7 @@ use std::{
 };
 use walkdir::WalkDir;
 
-const DIRS: [&str; 2] = ["tt/skills", ".agents"];
+const DIR: &str = ".agents";
 
 #[derive(Serialize)]
 pub struct Skill {
@@ -60,8 +60,9 @@ fn field(header: &str, key: &str) -> Option<String> {
 }
 
 fn discover(root: &Path) -> impl Iterator<Item = Skill> {
-    DIRS.into_iter()
-        .filter_map(move |dir| checked(root, dir, false).ok())
+    checked(root, DIR, false)
+        .ok()
+        .into_iter()
         .flat_map(|dir| {
             WalkDir::new(dir)
                 .follow_root_links(false)
@@ -117,7 +118,7 @@ pub fn list(root: &Path, query: &str) -> Listing {
 }
 
 pub fn empty_message() -> String {
-    format!("./{} 下未找到匹配的 SKILL.md", DIRS.join("、./"))
+    format!("./{DIR} 下未找到匹配的 SKILL.md")
 }
 
 pub(super) fn catalog(root: &Path) -> Vec<Skill> {
@@ -142,7 +143,7 @@ mod tests {
         let tmp = tempfile::tempdir()?;
         let root = tmp.path().join("project");
         for dir in [
-            "tt/skills/global",
+            "project/tt/skills/legacy",
             ".agents/skills/global",
             "project/.tt/skills/hidden",
             "project/other",
@@ -152,16 +153,11 @@ mod tests {
             fs::write(dir.join("SKILL.md"), "outside")?;
         }
         assert!(catalog(&root).is_empty());
-        assert!(!root.join("tt").exists());
-        assert!(!root.join(".agents").exists());
+        assert!(list(&root, "").items.is_empty());
+        let dir = root.join(".agents");
+        assert!(!dir.exists());
 
-        symlink(tmp.path().join(".agents"), root.join(".agents"))?;
-        symlink(tmp.path().join("tt"), root.join("tt"))?;
-        assert!(catalog(&root).is_empty());
-        fs::remove_file(root.join("tt"))?;
-        fs::create_dir(root.join("tt"))?;
-        let dir = root.join("tt/skills");
-        symlink(tmp.path().join("tt/skills"), &dir)?;
+        symlink(tmp.path().join(".agents"), &dir)?;
         assert!(catalog(&root).is_empty());
         fs::remove_file(&dir)?;
 
@@ -172,7 +168,7 @@ mod tests {
         symlink(root.join("other/SKILL.md"), dir.join("SKILL.md"))?;
         assert_eq!(
             serde_json::to_value(catalog(&root))?,
-            serde_json::json!([{"name":"review", "description":"", "path":"tt/skills/team/review"}])
+            serde_json::json!([{"name":"review", "description":"", "path":".agents/team/review"}])
         );
         Ok(())
     }
@@ -180,7 +176,7 @@ mod tests {
     #[test]
     fn metadata_stays_inside_front_matter() -> Result<()> {
         let tmp = tempfile::tempdir()?;
-        let dir = tmp.path().join("tt/skills/a");
+        let dir = tmp.path().join(".agents/skills/a");
         fs::create_dir_all(&dir)?;
         let file = dir.join("SKILL.md");
         fs::write(

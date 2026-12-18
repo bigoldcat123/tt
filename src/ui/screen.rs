@@ -613,7 +613,7 @@ mod tests {
         let tmp = tempfile::tempdir()?;
         let mut app = App::open(tmp.path().into())?;
         for name in ["first", "second"] {
-            let dir = tmp.path().join("tt/skills").join(name);
+            let dir = tmp.path().join(".agents/skills").join(name);
             std::fs::create_dir_all(&dir)?;
             std::fs::write(dir.join("SKILL.md"), "# No description")?;
         }
@@ -623,11 +623,11 @@ mod tests {
         assert_eq!(top[2].0, AQUA);
         assert_eq!(top[2].1.text, "  1. first");
         assert_eq!(top[3].0, SOFT);
-        assert_eq!(top[3].1.text, "     tt/skills/first/SKILL.md");
+        assert_eq!(top[3].1.text, "     .agents/skills/first/SKILL.md");
         assert!(top[4].1.text.is_empty());
         app.scroll_by(5);
         let end = transcript(&mut app, 48, 5);
-        assert_eq!(end[3].1.text, "     tt/skills/second/SKILL.md");
+        assert_eq!(end[3].1.text, "     .agents/skills/second/SKILL.md");
         Ok(())
     }
 

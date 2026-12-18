@@ -53,9 +53,9 @@ unset OPENAI_API_KEY
 
 ## 工作目录中的 skill
 
-tt 依次在选定工作目录的 `./tt/skills/` 和 `./.agents/` 下递归查找 `SKILL.md`，包括 `.agents/skills/` 下的文件。缺失的目录和符号链接会跳过。tt 不会向上查找，也不会扫描用户目录或全局位置。
+tt 只在选定工作目录的 `./.agents/` 下递归查找 `SKILL.md`，跳过符号链接。目录不存在时列表为空。tt 不会向上查找，也不会扫描用户目录或全局位置。
 
-例如，在项目里创建 `tt/skills/review/SKILL.md`，写入以下内容。
+例如，在项目里创建 `.agents/skills/review/SKILL.md`，写入以下内容。
 
 ```markdown
 ---
@@ -67,7 +67,7 @@ description: 审查 Rust 代码改动
 
 输入 `/skills` 查看列表，或用 `/skills rust` 筛选。命令只在本地运行，每次都会重新扫描。文件头可省略，缺少 `name` 时使用所在目录名。
 
-每轮开始时，tt 会刷新列表，通过原生 Shell 工具的 `environment.skills` 发送最多 200 个本地 skill。每项包含名称、简介和工作目录内的相对目录路径，例如 `tt/skills/review`。可以直接说「用 review 检查这次改动」。tt 不会预先上传 skill 文件包。模型按需读取的文件内容会作为工具结果发给服务并进入对话历史。
+每轮开始时，tt 会刷新列表，通过原生 Shell 工具的 `environment.skills` 发送最多 200 个本地 skill。每项包含名称、简介和工作目录内的相对目录路径，例如 `.agents/skills/review`。可以直接说「用 review 检查这次改动」。tt 不会预先上传 skill 文件包。模型按需读取的文件内容会作为工具结果发给服务并进入对话历史。
 
 ## 粘贴图片
 

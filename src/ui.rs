@@ -501,7 +501,7 @@ mod tests {
         let tmp = tempfile::tempdir()?;
         let mut app = App::open(tmp.path().into())?;
         app.command("/skills")?;
-        assert!(app.note.contains("./tt/skills"));
+        assert!(!app.note.contains("tt/skills"));
         assert!(app.note.contains("./.agents"));
         let local = app.root.join(".agents/release");
         fs::create_dir_all(&local)?;
@@ -511,7 +511,8 @@ mod tests {
             app.skill_list.as_ref().unwrap().items[0].path,
             ".agents/release"
         );
-        let dir = app.root.join("tt/skills/check");
+        fs::remove_file(local.join("SKILL.md"))?;
+        let dir = app.root.join(".agents/skills/check");
         fs::create_dir_all(&dir)?;
         fs::write(
             dir.join("SKILL.md"),
@@ -522,13 +523,12 @@ mod tests {
             let skill = &app.skill_list.as_ref().unwrap().items[0];
             assert_eq!(skill.name, "Review");
             assert_eq!(skill.description, "检查代码");
-            assert_eq!(skill.path, "tt/skills/check");
+            assert_eq!(skill.path, ".agents/skills/check");
         }
         app.command("/skills missing")?;
         assert!(app.skill_list.is_none());
         assert!(app.note.contains("未找到"));
         fs::remove_file(dir.join("SKILL.md"))?;
-        fs::remove_file(local.join("SKILL.md"))?;
         app.command("/skills")?;
         assert!(app.note.contains("未找到"));
         assert!(app.job.is_none() && app.session.history.is_empty());
