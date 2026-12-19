@@ -1,4 +1,4 @@
-use super::LIMIT;
+use super::{Call, LIMIT, Tool};
 use anyhow::{Result, ensure};
 use std::{
     io::{self, Read},
@@ -9,6 +9,49 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+
+pub(super) const TOOL: Tool = Tool {
+    name: "shell",
+    description: "Run a non-interactive POSIX command in a fresh /bin/sh from the workspace root. Timeout 60s. Returns exit status, stdout and stderr.",
+    fields: &[(
+        "command",
+        "Pass the command directly to sh -c. Use relative paths and omit cd to the workspace root.",
+    )],
+    requires_approval: true,
+    run,
+};
+
+fn run(call: &Call<'_>) -> Result<String> {
+    run_command(
+        call.root,
+        call.field("command")?,
+        call.stop,
+        Duration::from_secs(60),
+    )
+}
+
+// Match only a literal workspace path. Keep expansions and the command body intact.
+pub fn without_workspace_cd<'a>(root: &Path, command: &'a str) -> Option<&'a str> {
+    let path = root.to_str()?;
+    let blanks = [' ', '\t'];
+    let args = command
+        .trim_start_matches(blanks)
+        .strip_prefix("cd ")?
+        .trim_start_matches(blanks);
+    let rest = match args.chars().next()? {
+        '\'' if !path.contains('\'') => args[1..].strip_prefix(path)?.strip_prefix('\'')?,
+        '"' if !path.contains(['"', '$', '`', '\\']) => {
+            args[1..].strip_prefix(path)?.strip_prefix('"')?
+        }
+        _ => args.strip_prefix(shell_words::quote(path).as_ref())?,
+    };
+    let rest = rest.trim_start_matches(blanks);
+    let body = rest
+        .strip_prefix("&&")
+        .or_else(|| rest.strip_prefix("& "))?
+        .trim_start_matches(blanks);
+    (!body.is_empty() && !body.starts_with(['-', '&', '|', ';', '#'])).then_some(body)
+}
 
 struct Capture {
     reader: io::PipeReader,
@@ -67,12 +110,7 @@ impl Capture {
     }
 }
 
-pub(super) fn run(
-    root: &Path,
-    command: &str,
-    stop: &AtomicBool,
-    timeout: Duration,
-) -> Result<String> {
+fn run_command(root: &Path, command: &str, stop: &AtomicBool, timeout: Duration) -> Result<String> {
     ensure!(!stop.load(Ordering::Relaxed), "已取消");
     let (mut stdout, out) = Capture::pipe()?;
     let (mut stderr, err) = Capture::pipe()?;
@@ -131,12 +169,12 @@ mod tests {
     #[test]
     fn shell_runs_in_workspace_and_drains_both_pipes() -> Result<()> {
         let tmp = tempfile::tempdir()?;
-        let run_command = |cmd| run(tmp.path(), cmd, &false.into(), Duration::from_secs(5));
+        let run = |cmd| run_command(tmp.path(), cmd, &false.into(), Duration::from_secs(5));
         fs::create_dir(tmp.path().join("sub"))?;
-        assert!(run_command("cd sub && pwd")?.contains("/sub\n"));
-        let output = run_command("printf ok; printf warning >&2; exit 7")?;
+        assert!(run("cd sub && pwd")?.contains("/sub\n"));
+        let output = run("printf ok; printf warning >&2; exit 7")?;
         assert_eq!(output, "exit status: 7\nstdout:\nok\nstderr:\nwarning");
-        let large = run_command("yes abc | head -n 20000 >&2; yes def | head -n 20000")?;
+        let large = run("yes abc | head -n 20000 >&2; yes def | head -n 20000")?;
         assert!(large.starts_with("exit status: 0"));
         assert_eq!(large.matches("[截断]").count(), 2);
         assert!(large.len() < LIMIT + 100);
@@ -145,7 +183,7 @@ mod tests {
 
     #[test]
     fn timeout_preserves_partial_output() -> Result<()> {
-        let output = run(
+        let output = run_command(
             Path::new("."),
             "printf started; printf wait >&2; sleep 5",
             &false.into(),
@@ -163,7 +201,44 @@ mod tests {
                 thread::sleep(Duration::from_millis(100));
                 stop.store(true, Ordering::Relaxed);
             });
-            assert!(run(Path::new("."), "sleep 5", &stop, Duration::from_secs(60)).is_err());
+            assert!(
+                run_command(Path::new("."), "sleep 5", &stop, Duration::from_secs(60)).is_err()
+            );
         });
+    }
+
+    #[test]
+    fn only_strips_literal_workspace_cd() {
+        let root = Path::new("/tmp/project");
+        for prefix in [
+            "cd /tmp/project && ",
+            "cd '/tmp/project' & ",
+            "cd \"/tmp/project\"&&",
+        ] {
+            let body = "printf '%s' \"$PWD\" && cat 'my file'";
+            assert_eq!(
+                without_workspace_cd(root, &format!("{prefix}{body}")),
+                Some(body)
+            );
+        }
+        for command in [
+            "cd /tmp/project/sub && pwd",
+            "cd /tmp/project2 && pwd",
+            "cd sub && pwd",
+            "cd /tmp/project || exit",
+            "cd /tmp/project &> log",
+            "echo 'cd /tmp/project && pwd'",
+        ] {
+            assert_eq!(without_workspace_cd(root, command), None);
+        }
+        let special = Path::new("/tmp/$USER dir");
+        assert_eq!(
+            without_workspace_cd(special, "cd '/tmp/$USER dir' && pwd"),
+            Some("pwd")
+        );
+        assert_eq!(
+            without_workspace_cd(special, "cd \"/tmp/$USER dir\" && pwd"),
+            None
+        );
     }
 }
