@@ -21,7 +21,7 @@ use std::{
     time::Duration,
 };
 
-const HELP: &str = "  /new         新建独立对话       Ctrl+N\n  /sessions    切换历史对话       Ctrl+L\n  /approval    查看工具权限，on 开启确认，off 完全访问\n  /skills      列出工作目录的 skill，可加关键词查找\n  /todo        查看本对话的待办\n  /help        显示快捷键\n  /quit        退出               Ctrl+C\n\n  Shift+Tab 切换推理强度（low → medium → high）\n  鼠标左键拖选，松开自动复制\n  Ctrl+V 粘贴截图或多张图片   退格删除图片\n  Enter 发送   Ctrl+J 换行   Ctrl+U 清空输入\n  滚轮或 PgUp / PgDn 滚动   Esc 取消生成或关闭面板";
+const HELP: &str = "  /new         新建独立对话       Ctrl+N\n  /sessions    切换历史对话       Ctrl+L\n  /approval    查看工具权限，on 开启确认，off 完全访问\n  /skills      列出工作目录的 skill，可加关键词查找\n  /todo        查看本对话的待办\n  /help        显示快捷键\n  /quit        退出               Ctrl+C\n\n  Shift+Tab 切换推理强度（low → medium → high）\n  鼠标左键拖选，松开自动复制\n  Ctrl+V 粘贴截图或多张图片   退格删除图片\n  Enter 发送   Ctrl+J 换行   Ctrl+U 清空输入\n  生成时可继续输入，按 Enter 打断并发送新消息\n  滚轮或 PgUp / PgDn 滚动   Esc 取消生成或关闭面板";
 
 #[derive(Default)]
 struct Editor {
@@ -135,6 +135,9 @@ struct App {
     picker: Option<Picker>,
     approval: Option<Approval>,
     job: Option<Job>,
+    // New messages are already saved. Wait for the old journal writer to stop
+    // before replaying the session with the next turn's approval setting.
+    restart_with_approval: Option<bool>,
     // None aligns a newly opened list to its first row after wrapping.
     scroll: Option<usize>,
     partial: String,
@@ -162,6 +165,7 @@ impl App {
             skill_list: None,
             editor: Editor::default(),
             job: None,
+            restart_with_approval: None,
             picker: None,
             approval: None,
             scroll: Some(0),
@@ -220,6 +224,9 @@ impl App {
     fn command(&mut self, command: &str) -> Result<bool> {
         self.clear_note();
         match command {
+            "/new" | "/sessions" | "/quit" if self.job.is_some() => {
+                self.note = "请先按 Esc 停止当前任务".into();
+            }
             "/new" => {
                 if !self.session.history.is_empty() {
                     self.switch(Session::new(&self.dir)?);
@@ -272,28 +279,51 @@ impl App {
         let result = (|| -> Result<()> {
             self.config.validate()?;
             let ask = workspace::approval_required(&self.dir)?;
-            if self.editor.images.is_empty() {
-                self.session
-                    .append(Kind::User, self.editor.text.trim().into())?;
+            let (text, content) = if self.editor.images.is_empty() {
+                let text = self.editor.text.trim().to_owned();
+                (text.clone(), Value::String(text))
             } else {
-                self.session.append_user(
+                (
                     self.editor.display().0.into_owned(),
                     self.editor.content(&self.dir)?,
-                )?;
-            }
+                )
+            };
+            let notice = (!self.partial.is_empty()).then(|| self.interruption_note("已打断"));
+            self.session.append_user(text, content, notice)?;
+            self.partial.clear();
             self.editor = Editor::default();
-            self.status = "等待响应".into();
-            self.job = Some(agent::start(
-                self.config.clone(),
-                self.root.clone(),
-                self.session.path.clone(),
-                ask,
-            ));
+            if let Some(job) = &self.job {
+                job.cancel();
+                self.approval = None;
+                self.restart_with_approval = Some(ask);
+                self.status = "正在打断".into();
+            } else {
+                self.start_job(ask);
+            }
             Ok(())
         })();
         if let Err(e) = result {
             self.note = format!("发送失败  {e:#}");
         }
+    }
+
+    fn start_job(&mut self, ask: bool) {
+        self.status = "等待响应".into();
+        self.job = Some(agent::start(
+            self.config.clone(),
+            self.root.clone(),
+            self.session.path.clone(),
+            ask,
+        ));
+    }
+
+    fn interruption_note(&self, reason: &str) -> String {
+        let note = if self.partial.is_empty() {
+            reason.to_owned()
+        } else {
+            format!("{reason}\n[未完成] {}", self.partial)
+        };
+        note.replace(&self.config.key, "[redacted]")
     }
 
     fn poll_job(&mut self) -> Result<bool> {
@@ -308,6 +338,18 @@ impl App {
             };
             changed = true;
             match event {
+                Event::Done(result) => {
+                    self.job = None;
+                    self.approval = None;
+                    if let Some(ask) = self.restart_with_approval.take() {
+                        self.start_job(ask);
+                    } else if let Err(e) = result {
+                        self.session
+                            .append(Kind::Notice, self.interruption_note(&format!("{e:#}")))?;
+                    }
+                    self.partial.clear();
+                }
+                _ if job.cancelled() => continue,
                 Event::Text(s) => {
                     self.status = "生成中".into();
                     self.partial.push_str(&s);
@@ -324,29 +366,11 @@ impl App {
                     self.session.append(kind, text)?;
                 }
                 Event::Approval(preview, respond) => {
-                    if job.cancelled() {
-                        continue;
-                    }
                     self.approval = Some(Approval {
                         preview,
                         respond,
                         offset: 0,
                     });
-                }
-                Event::Done(result) => {
-                    self.job = None;
-                    self.approval = None;
-                    if let Err(e) = result {
-                        let partial = std::mem::take(&mut self.partial);
-                        let note = if partial.is_empty() {
-                            format!("{e:#}")
-                        } else {
-                            format!("{e:#}\n[未完成] {partial}")
-                        };
-                        self.session
-                            .append(Kind::Notice, note.replace(&self.config.key, "[redacted]"))?;
-                    }
-                    self.partial.clear();
                 }
             }
         }
@@ -391,6 +415,7 @@ impl App {
             && (cancel || key == Key::Esc)
         {
             job.cancel();
+            self.restart_with_approval = None;
             self.approval = None;
             self.status = "正在取消".into();
         } else if key == Key::PageUp {
@@ -407,14 +432,15 @@ impl App {
                 Key::Up => a.offset = a.offset.saturating_sub(1),
                 _ => {}
             }
-        } else if self.job.is_none() {
+        } else {
             match key {
                 _ if cancel => return Ok(true),
                 Key::Char('n') if ctrl => return self.command("/new"),
                 Key::Char('l') if ctrl => return self.command("/sessions"),
                 Key::BackTab | Key::Tab
-                    if event.modifiers == Mods::SHIFT
-                        || (key == Key::BackTab && event.modifiers.is_empty()) =>
+                    if self.job.is_none()
+                        && (event.modifiers == Mods::SHIFT
+                            || (key == Key::BackTab && event.modifiers.is_empty())) =>
                 {
                     self.config.effort = self.config.effort.next();
                 }
@@ -457,7 +483,7 @@ pub fn run(root: PathBuf) -> Result<()> {
                     break;
                 }
             }
-            event::Event::Paste(s) if app.job.is_none() && app.picker.is_none() => {
+            event::Event::Paste(s) if app.approval.is_none() && app.picker.is_none() => {
                 screen.clear_selection();
                 app.paste(Some(s));
             }
@@ -483,8 +509,100 @@ pub fn run(root: PathBuf) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::mock::{exchange, mock_endpoint, receive};
     use base64::{Engine, engine::general_purpose::STANDARD};
-    use std::fs;
+    use std::{fs, io::Write, thread, time::Instant};
+
+    fn poll_until(app: &mut App, ready: impl Fn(&App) -> bool) -> Result<()> {
+        let start = Instant::now();
+        while !ready(app) {
+            ensure!(start.elapsed() < Duration::from_secs(5), "等待工作线程超时");
+            app.poll_job()?;
+            thread::sleep(Duration::from_millis(5));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn enter_interrupts_stream_and_replays_followups_once() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut app = App::open(tmp.path().into())?;
+        let (listener, config) = mock_endpoint()?;
+        app.config = config;
+        let server = thread::spawn(move || -> Result<Value> {
+            let (mut stream, _) = receive(&listener)?;
+            let delta = json!({"type":"response.output_text.delta","delta":"半句话"});
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {delta}\n\n"
+            )?;
+            // Keep the first response open until the client interrupts it.
+            exchange(
+                &listener,
+                json!([{
+                    "type":"message","content":[{"type":"output_text","text":"新回答"}]
+                }]),
+            )
+        });
+        let enter = KeyEvent::new(Key::Enter, Mods::NONE);
+        app.command("原问题")?;
+        poll_until(&mut app, |app| app.partial == "半句话")?;
+        app.key(enter, 10)?;
+        app.key(KeyEvent::new(Key::Char('改'), Mods::NONE), 10)?;
+        app.key(KeyEvent::new(Key::Char('j'), Mods::CONTROL), 10)?;
+        app.paste(Some("简短些".into()));
+        app.key(KeyEvent::new(Key::Backspace, Mods::NONE), 10)?;
+        assert_eq!(app.editor.text, "改\n简短");
+        assert!(!app.job.as_ref().unwrap().cancelled());
+        assert_eq!(app.session.history.len(), 1);
+
+        app.key(enter, 10)?;
+        assert!(app.job.as_ref().unwrap().cancelled());
+        assert!(app.partial.is_empty() && app.editor.text.is_empty());
+        app.paste(Some("用中文".into()));
+        app.key(enter, 10)?;
+        app.paste(Some("下一条草稿".into()));
+        poll_until(&mut app, |app| app.job.is_none())?;
+        assert_eq!(app.editor.text, "下一条草稿");
+        let history = &app.session.history;
+        assert_eq!(history.len(), 5);
+        assert_eq!(history[1].kind, Kind::Notice);
+        assert!(history[1].text.contains("[未完成] 半句话"));
+        assert_eq!(history[4].text, "新回答");
+        let request = server.join().unwrap()?;
+        assert_eq!(
+            request["input"],
+            json!([
+                {"role":"user","content":"原问题"},
+                {"role":"user","content":"改\n简短"},
+                {"role":"user","content":"用中文"}
+            ])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn escape_stops_pending_restart_and_preserves_draft() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut app = App::open(tmp.path().into())?;
+        let (_listener, config) = mock_endpoint()?;
+        app.config = config;
+        app.command("原问题")?;
+        let path = app.session.path.clone();
+        for command in ["/new", "/sessions", "/quit", "/help"] {
+            assert!(!app.command(command)?);
+            assert!(app.picker.is_none());
+            assert_eq!(app.session.path, path);
+            assert!(!app.job.as_ref().unwrap().cancelled());
+        }
+        app.command("补充")?;
+        app.editor.insert("草稿");
+        app.key(KeyEvent::new(Key::Esc, Mods::NONE), 10)?;
+        poll_until(&mut app, |app| app.job.is_none())?;
+        assert_eq!(app.editor.text, "草稿");
+        assert_eq!(app.session.history[1].text, "补充");
+        Ok(())
+    }
 
     #[test]
     fn skills_command_searches_locally_and_refreshes() -> Result<()> {
@@ -576,7 +694,7 @@ mod tests {
         fs::remove_file(&first)?;
         fs::remove_file(&second)?;
         let mut s = Session::new(dir)?;
-        s.append_user(editor.display().0.into_owned(), editor.content(dir)?)?;
+        s.append_user(editor.display().0.into_owned(), editor.content(dir)?, None)?;
         let hash = "431ced6916a2a21a156e38701afe55bbd7f88969fbbfc56d7fe099d47f265460";
         let url = format!("attachment://{hash}");
         let data = format!("data:image/png;base64,{}", STANDARD.encode(&png));

@@ -139,8 +139,11 @@ impl Agent {
             ensure!(!self.stop.load(Ordering::Relaxed), "已取消");
             let items =
                 config.request(&mut history.input, &instructions, &tools, &self.stop, |s| {
-                    let _ = self.tx.send(Event::Text(s.into()));
+                    if !self.stop.load(Ordering::Relaxed) {
+                        let _ = self.tx.send(Event::Text(s.into()));
+                    }
                 })?;
+            ensure!(!self.stop.load(Ordering::Relaxed), "已取消");
             for item in &items {
                 history.append(item)?;
             }
@@ -173,16 +176,16 @@ impl Agent {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod mock {
     use super::*;
     use std::{
         io::{BufRead, BufReader, Read, Write},
-        net::TcpListener,
+        net::{TcpListener, TcpStream},
         time::Duration,
     };
 
-    fn exchange(listener: &TcpListener, output: Value) -> Result<Value> {
-        let (mut conn, _) = listener.accept()?;
+    pub fn receive(listener: &TcpListener) -> Result<(TcpStream, Value)> {
+        let (conn, _) = listener.accept()?;
         conn.set_read_timeout(Some(Duration::from_secs(3)))?;
         let mut reader = BufReader::new(&conn);
         let mut headers = String::new();
@@ -201,7 +204,11 @@ mod tests {
             .unwrap();
         let mut body = vec![0; size];
         reader.read_exact(&mut body)?;
-        let request: Value = serde_json::from_slice(&body)?;
+        Ok((conn, serde_json::from_slice(&body)?))
+    }
+
+    pub fn exchange(listener: &TcpListener, output: Value) -> Result<Value> {
+        let (mut conn, request) = receive(listener)?;
         let event = json!({"type":"response.completed","response":{"output":output}});
         let data = format!("data: {event}\n\n");
         write!(
@@ -212,7 +219,7 @@ mod tests {
         Ok(request)
     }
 
-    fn mock_endpoint() -> Result<(TcpListener, Config)> {
+    pub fn mock_endpoint() -> Result<(TcpListener, Config)> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let config = Config {
             url: format!("http://{}/v1/responses", listener.local_addr()?),
@@ -222,6 +229,12 @@ mod tests {
         };
         Ok((listener, config))
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{mock::*, *};
+    use std::time::Duration;
 
     #[test]
     fn todo_updates_only_extend_history_across_turns() -> Result<()> {

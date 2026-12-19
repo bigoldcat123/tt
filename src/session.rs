@@ -124,7 +124,7 @@ impl Session {
 
     pub fn append(&mut self, kind: Kind, text: String) -> Result<()> {
         if kind == Kind::User {
-            return self.append_user(text.clone(), Value::String(text));
+            return self.append_user(text.clone(), Value::String(text), None);
         }
         self.record(Entry {
             kind,
@@ -133,8 +133,16 @@ impl Session {
         })
     }
 
-    pub fn append_user(&mut self, text: String, content: Value) -> Result<()> {
+    pub fn append_user(
+        &mut self,
+        text: String,
+        content: Value,
+        prior_notice: Option<String>,
+    ) -> Result<()> {
         let turn = Journal::create(&self.path, content)?;
+        if let Some(note) = prior_notice {
+            self.append(Kind::Notice, note)?;
+        }
         self.record(Entry {
             kind: Kind::User,
             text,

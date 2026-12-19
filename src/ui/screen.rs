@@ -489,30 +489,31 @@ impl Screen {
         } else {
             let (display, pos) = app.editor.display();
             let (lines, (cx, cy)) = wrap(&display, width - 5, pos);
-            let count = if app.job.is_some() {
-                1
-            } else {
-                lines.len().min((content_height - 3).min(5))
-            };
+            let count = lines.len().min((content_height - 3).min(5));
             let start = cy.saturating_sub(count - 1);
             let body = content_height - 1 - count;
             rows.extend(transcript(app, width, body));
             rows.resize(body, (PLAIN, Line::default()));
-            rows.push((
-                if app.job.is_some() { AQUA } else { SOFT },
-                "─".repeat(width).into(),
-            ));
-            if app.job.is_some() {
-                rows.push((AQUA, format!("  ◌  {} …", app.status).into()));
-            } else {
-                cursor = Some(((4 + cx) as u16, (rows.len() + cy - start) as u16));
-                for (i, line) in lines.into_iter().skip(start).take(count).enumerate() {
-                    let prompt = if i == 0 { "  › " } else { "    " };
-                    if app.editor.text.is_empty() {
-                        rows.push((SOFT, "  › 输入消息…".into()));
-                    } else {
-                        rows.push((PLAIN, line.padded(prompt)));
+            if let Some(job) = &app.job {
+                let mut status = format!("─ {} ", app.status);
+                if !job.cancelled() {
+                    let hint = "· Enter 打断并发送 ";
+                    if columns(&status) + columns(hint) <= width {
+                        status.push_str(hint);
                     }
+                }
+                let rule = "─".repeat(width.saturating_sub(columns(&status)));
+                rows.push((AQUA, format!("{status}{rule}").into()));
+            } else {
+                rows.push((SOFT, "─".repeat(width).into()));
+            }
+            cursor = Some(((4 + cx) as u16, (rows.len() + cy - start) as u16));
+            for (i, line) in lines.into_iter().skip(start).take(count).enumerate() {
+                let prompt = if i == 0 { "  › " } else { "    " };
+                if app.editor.text.is_empty() {
+                    rows.push((SOFT, "  › 输入消息…".into()));
+                } else {
+                    rows.push((PLAIN, line.padded(prompt)));
                 }
             }
         }
