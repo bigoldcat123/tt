@@ -287,7 +287,6 @@ impl App {
                 self.config.clone(),
                 self.root.clone(),
                 self.session.path.clone(),
-                self.session.todo.clone(),
                 ask,
             ));
             Ok(())
