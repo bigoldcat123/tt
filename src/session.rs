@@ -1,8 +1,9 @@
 use crate::{
     journal::Journal,
-    message::{Body, Entry, Kind, Part},
+    message::{Entry, Kind},
 };
 use anyhow::{Context, Result};
+use serde_json::Value;
 use std::{
     collections::VecDeque,
     fs::{self, File, OpenOptions},
@@ -41,7 +42,7 @@ pub fn list(dir: &Path) -> Result<Vec<(PathBuf, String)>> {
                     if first.kind != Kind::User || first.turn.is_none() {
                         continue;
                     }
-                    title(&first.display())
+                    title(&first.text)
                 }
                 None => "新对话".into(),
             };
@@ -109,38 +110,39 @@ impl Session {
 
     fn push(&mut self, entry: Entry) {
         if self.history.is_empty() {
-            self.title = title(&entry.display());
+            self.title = title(&entry.text);
         }
         if entry.kind == Kind::Todo {
-            self.todo = entry.display().into_owned();
+            self.todo = entry.text.clone();
         }
-        self.bytes += entry.size();
+        self.bytes += entry.text.len();
         self.history.push_back(entry);
         while self.history.len() > 1 && (self.bytes > 192 * 1024 || self.history.len() > 300) {
-            self.bytes -= self.history.pop_front().unwrap().size();
+            self.bytes -= self.history.pop_front().unwrap().text.len();
         }
     }
 
     pub fn append(&mut self, kind: Kind, text: String) -> Result<()> {
-        self.record(Entry {
-            turn: None,
-            kind,
-            body: Body::Text(text),
-        })
-    }
-
-    pub fn append_parts(&mut self, parts: Vec<Part>) -> Result<()> {
-        self.record(Entry {
-            turn: None,
-            kind: Kind::User,
-            body: Body::Content(parts),
-        })
-    }
-
-    fn record(&mut self, mut entry: Entry) -> Result<()> {
-        if entry.kind == Kind::User {
-            entry.turn = Some(Journal::create(&self.path, &entry.body)?);
+        if kind == Kind::User {
+            return self.append_user(text.clone(), Value::String(text));
         }
+        self.record(Entry {
+            kind,
+            text,
+            turn: None,
+        })
+    }
+
+    pub fn append_user(&mut self, text: String, content: Value) -> Result<()> {
+        let turn = Journal::create(&self.path, content)?;
+        self.record(Entry {
+            kind: Kind::User,
+            text,
+            turn: Some(turn),
+        })
+    }
+
+    fn record(&mut self, entry: Entry) -> Result<()> {
         let mut data = serde_json::to_vec(&entry)?;
         data.push(b'\n');
         self.log.write_all(&data)?;

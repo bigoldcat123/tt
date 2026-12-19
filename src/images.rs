@@ -1,11 +1,11 @@
-use crate::{message::Part, workspace};
+use crate::workspace;
 use anyhow::{Context, Result, bail, ensure};
-use base64::{Engine, engine::general_purpose::STANDARD};
+use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
-    io::{Read, Write},
+    io::{self, BufWriter, Read, Write},
     path::{Path, PathBuf},
 };
 use tempfile::NamedTempFile;
@@ -34,12 +34,8 @@ fn format(bytes: &[u8]) -> Result<&'static str> {
     }
 }
 
-fn reference(bytes: &[u8]) -> Result<String> {
-    Ok(format!(
-        "attachments/{:x}.{}",
-        Sha256::digest(bytes),
-        format(bytes)?
-    ))
+fn image_part(url: &str) -> Value {
+    json!({"type":"input_image","image_url":url,"detail":"auto"})
 }
 
 fn load(path: &Path, limit: usize) -> Result<Vec<u8>> {
@@ -60,7 +56,8 @@ fn load(path: &Path, limit: usize) -> Result<Vec<u8>> {
 pub struct Draft {
     file: NamedTempFile,
     pub size: usize,
-    path: String,
+    hash: String,
+    mime: &'static str,
 }
 
 impl Draft {
@@ -74,35 +71,49 @@ impl Draft {
             .map(|p| {
                 let bytes = load(p, remaining)?;
                 remaining -= bytes.len();
-                let path =
-                    reference(&bytes).with_context(|| format!("不支持的图片 {}", p.display()))?;
+                let mime =
+                    format(&bytes).with_context(|| format!("不支持的图片 {}", p.display()))?;
                 let mut file = NamedTempFile::new_in(dir)?;
                 file.write_all(&bytes)?;
                 Ok(Self {
                     file,
-                    path,
+                    hash: format!("{:x}", Sha256::digest(&bytes)),
+                    mime,
                     size: bytes.len(),
                 })
             })
             .collect()
     }
 
-    pub fn save(&self, dir: &Path) -> Result<Part> {
-        workspace::private_dir(&dir.join("attachments"))?;
-        let destination = dir.join(&self.path);
-        match fs::hard_link(self.file.path(), &destination) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                ensure!(
-                    reference(&load(&destination, self.size)?)? == self.path,
-                    "已保存的附件损坏"
-                );
+    pub fn save(&self, dir: &Path) -> Result<Value> {
+        let dir = dir.join("attachments");
+        workspace::private_dir(&dir)?;
+        let path = dir.join(&self.hash);
+        let header = format!("data:image/{};base64,", self.mime);
+        if path.try_exists()? {
+            let meta = path.symlink_metadata()?;
+            let size = header.len() + self.size.div_ceil(3) * 4;
+            ensure!(
+                meta.is_file() && meta.len() == size as u64,
+                "已保存的附件损坏"
+            );
+        } else {
+            let mut file = NamedTempFile::new_in(&dir)?;
+            file.write_all(header.as_bytes())?;
+            {
+                let mut encoder =
+                    base64::write::EncoderWriter::new(BufWriter::new(&mut file), &STANDARD);
+                io::copy(&mut File::open(self.file.path())?, &mut encoder)?;
+                encoder.finish()?.flush()?;
             }
-            Err(e) => return Err(e.into()),
+            // Another session may have saved the same image while we encoded it.
+            if let Err(e) = file.persist_noclobber(&path)
+                && e.error.kind() != io::ErrorKind::AlreadyExists
+            {
+                return Err(e.error.into());
+            }
         }
-        Ok(Part::Image {
-            path: self.path.clone(),
-        })
+        Ok(image_part(&format!("attachment://{}", self.hash)))
     }
 }
 
@@ -114,47 +125,60 @@ pub struct Images {
 impl Images {
     pub fn new(dir: &Path) -> Self {
         Self {
-            dir: dir.into(),
-            history: vec![],
+            dir: dir.to_owned(),
+            history: Vec::new(),
         }
     }
 
-    fn image(&self, path: &str) -> Result<String> {
-        let name = path
-            .strip_prefix("attachments/")
+    fn resolve(&self, url: &str) -> Result<String> {
+        let hash = url
+            .strip_prefix("attachment://")
             .context("无效的附件引用")?;
         ensure!(
-            name.len() > 64
-                && name.as_bytes()[..64].iter().all(u8::is_ascii_hexdigit)
-                && matches!(&name[64..], ".png" | ".jpeg" | ".webp" | ".gif"),
+            hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
             "无效的附件名称"
         );
-        let bytes = load(&self.dir.join(path), MAX_BYTES)?;
-        ensure!(reference(&bytes)? == path, "附件内容与哈希不匹配");
-        let mut url = format!("data:image/{};base64,", format(&bytes)?);
-        STANDARD.encode_string(&bytes, &mut url);
-        Ok(url)
+        let path = workspace::checked(&self.dir, &format!("attachments/{hash}"), false)
+            .with_context(|| format!("无法读取附件 {hash}"))?;
+        let meta = path.symlink_metadata()?;
+        ensure!(
+            meta.is_file() && meta.len() <= (MAX_BYTES.div_ceil(3) * 4 + 32) as u64,
+            "无效的附件"
+        );
+        let data = fs::read_to_string(path)?;
+        let (mime, body) = data.split_once(";base64,").context("无效的图片附件")?;
+        ensure!(
+            matches!(
+                mime,
+                "data:image/png" | "data:image/jpeg" | "data:image/webp" | "data:image/gif"
+            ) && !body.is_empty()
+                && body.len().is_multiple_of(4),
+            "无效的图片附件"
+        );
+        Ok(data)
     }
 
-    // Only our local input records contain attachment references. API output
-    // items (including opaque reasoning fields) never go through this conversion.
+    // Keep references in the journal. Only resolve actual image parts for the API.
     pub fn expand(&mut self, item: &mut Value) -> Result<()> {
         let user = item["role"] == "user";
-        let field = if user { "content" } else { "output" };
+        let field = if user {
+            "content"
+        } else if item["type"] == "function_call_output" {
+            "output"
+        } else {
+            return Ok(());
+        };
         if let Some(parts) = item.get_mut(field).and_then(Value::as_array_mut) {
             for part in parts {
                 if part["type"] != "input_image" {
                     continue;
                 }
-                let path = part
-                    .as_object_mut()
-                    .and_then(|obj| obj.remove("attachment"))
-                    .context("缺少附件引用")?;
-                let path = path.as_str().context("附件路径无效")?;
-                part["image_url"] = Value::String(self.image(path)?);
+                let url = part["image_url"].as_str().context("缺少图片引用")?;
+                let data = self.resolve(url)?;
                 if user {
-                    self.history.push(path.into());
+                    self.history.push(url.into());
                 }
+                part["image_url"] = Value::String(data);
             }
         }
         Ok(())
@@ -165,7 +189,32 @@ impl Images {
             .parse::<usize>()?
             .checked_sub(1)
             .context("图片编号从 1 开始")?;
-        let path = self.history.get(i).context("当前对话无此历史图片")?.clone();
-        Ok(json!([{"type":"input_image","attachment":path,"detail":"auto"}]))
+        let url = self.history.get(i).context("当前对话无此历史图片")?;
+        Ok(Value::Array(vec![image_part(url)]))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_image_parts_resolve_local_references() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut images = Images::new(tmp.path());
+        let text = "[image] attachment://../other";
+        let mut item = json!({"role":"user","content":[{"type":"input_text","text":text}]});
+        images.expand(&mut item)?;
+        assert_eq!(item["content"][0]["text"], text);
+        assert!(images.reread("1").is_err());
+        assert!(images.resolve("attachment://../other").is_err());
+
+        let hash = "a".repeat(64);
+        let url = format!("attachment://{hash}");
+        let dir = tmp.path().join("attachments");
+        fs::create_dir(&dir)?;
+        fs::write(dir.join(&hash), "invalid")?;
+        assert!(images.resolve(&url).is_err());
+        Ok(())
     }
 }

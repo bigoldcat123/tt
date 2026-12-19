@@ -16,16 +16,19 @@ use std::{
 
 pub struct Input {
     data: tempfile::SpooledTempFile,
+    images: Images,
 }
 
 impl Input {
     fn new(dir: &Path) -> Self {
         Self {
             data: tempfile::spooled_tempfile_in(256 * 1024, dir),
+            images: Images::new(dir),
         }
     }
 
-    pub fn push(&mut self, item: &Value) -> Result<()> {
+    fn push(&mut self, item: &mut Value) -> Result<()> {
+        self.images.expand(item)?;
         if self.data.seek(SeekFrom::End(0))? > 0 {
             self.data.write_all(b",")?;
         }
@@ -59,15 +62,13 @@ impl Input {
 
 pub struct History {
     pub input: Input,
-    pub journal: Journal,
-    pub images: Images,
+    journal: Journal,
 }
 
 impl History {
     pub fn load(path: &Path, stop: &AtomicBool) -> Result<Self> {
         let dir = path.parent().context("缺少会话目录")?;
         let mut input = Input::new(dir);
-        let mut images = Images::new(dir);
         let mut current = None;
         for line in BufReader::new(File::open(path)?).lines() {
             ensure!(!stop.load(Ordering::Relaxed), "已取消");
@@ -77,20 +78,26 @@ impl History {
             }
             let id = entry.turn.context("会话缺少轮次编号")?;
             let journal = journal::location(path, id)?;
-            replay(&journal, &mut input, &mut images, stop)
+            replay(&journal, &mut input, stop)
                 .with_context(|| format!("无法恢复完整历史 {}", journal.display()))?;
             current = Some(journal);
         }
         let journal = Journal::open(&current.context("缺少本轮记录")?)?;
-        Ok(Self {
-            input,
-            images,
-            journal,
-        })
+        Ok(Self { input, journal })
+    }
+
+    pub fn append(&mut self, item: &mut Value) -> Result<()> {
+        self.journal.append(item)?;
+        self.input.push(item)
+    }
+
+    pub fn read_image(&self, id: &str) -> Result<Value> {
+        self.input.images.reread(id)
     }
 }
 
-fn replay(path: &Path, input: &mut Input, images: &mut Images, stop: &AtomicBool) -> Result<()> {
+/// relay event
+fn replay(path: &Path, input: &mut Input, stop: &AtomicBool) -> Result<()> {
     let mut pending = Vec::new();
     let mut seen_input = false;
     journal::read(path, |mut item| {
@@ -98,8 +105,7 @@ fn replay(path: &Path, input: &mut Input, images: &mut Images, stop: &AtomicBool
         if item["role"] == "user" {
             ensure!(!seen_input, "重复用户输入");
             seen_input = true;
-            images.expand(&mut item)?;
-            return input.push(&item);
+            return input.push(&mut item);
         }
         ensure!(seen_input, "缺少用户输入");
         match item["type"].as_str() {
@@ -114,19 +120,18 @@ fn replay(path: &Path, input: &mut Input, images: &mut Images, stop: &AtomicBool
                     .position(|call| call == id)
                     .context("工具结果没有匹配的调用")?;
                 pending.remove(pos);
-                images.expand(&mut item)?;
             }
             _ => ensure!(
                 item["type"].is_string() || item["role"].is_string(),
                 "无效的上下文项"
             ),
         }
-        input.push(&item)
+        input.push(&mut item)
     })?;
     ensure!(seen_input, "缺少用户输入");
     // A crash or cancellation must not trigger another execution of a side effect.
     for id in pending {
-        input.push(&json!({"type":"function_call_output","call_id":id,
+        input.push(&mut json!({"type":"function_call_output","call_id":id,
             "output":"Interrupted. No result was recorded. Execution status unknown. Do not automatically retry."}))?;
     }
     Ok(())

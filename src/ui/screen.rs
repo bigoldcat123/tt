@@ -301,7 +301,7 @@ fn transcript(app: &mut App, width: usize, height: usize) -> Vec<Row> {
             break;
         }
         let mut chunk = vec![];
-        bubble(&mut chunk, &entry.kind, &entry.display(), width);
+        bubble(&mut chunk, &entry.kind, &entry.text, width);
         len += chunk.len();
         chunks.push(chunk);
     }

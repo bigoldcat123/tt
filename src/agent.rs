@@ -81,11 +81,7 @@ impl Agent {
     }
 
     fn run(&self, config: &Config, root: &Path, session_path: &Path, todo: &str) -> Result<()> {
-        let History {
-            mut input,
-            mut images,
-            mut journal,
-        } = History::load(session_path, &self.stop)?;
+        let mut history = History::load(session_path, &self.stop)?;
         let instructions = format!(
             "You are tt, a concise coding agent. Reply in the user's language. Use paths relative to the workspace root (.). \
              Each command runs in a fresh non-interactive /bin/sh there, with a 60s limit per shell call. Run commands directly without a leading cd to the workspace, even if earlier calls used one. \
@@ -97,12 +93,12 @@ impl Agent {
         let tools = tools::schema();
         loop {
             ensure!(!self.stop.load(Ordering::Relaxed), "已取消");
-            let items = config.request(&mut input, &instructions, &tools, &self.stop, |s| {
-                let _ = self.tx.send(Event::Text(s.into()));
-            })?;
-            for item in &items {
-                journal.append(item)?;
-                input.push(item)?;
+            let mut items =
+                config.request(&mut history.input, &instructions, &tools, &self.stop, |s| {
+                    let _ = self.tx.send(Event::Text(s.into()));
+                })?;
+            for item in &mut items {
+                history.append(item)?;
             }
             let mut called = false;
             let mut replied = false;
@@ -137,7 +133,8 @@ impl Agent {
                                 .unwrap_or("");
                             self.record(Kind::Tool, format!("{name}  {}", clip(target, 180)))?;
                             if name == "read_image" {
-                                return images.reread(args["id"].as_str().context("缺少图片编号")?);
+                                return history
+                                    .read_image(args["id"].as_str().context("缺少图片编号")?);
                             }
                             let approve = |preview: &str| self.approve(preview);
                             tools::execute(
@@ -180,9 +177,7 @@ impl Agent {
                     }
                     _ => continue,
                 };
-                journal.append(&result)?;
-                images.expand(&mut result)?;
-                input.push(&result)?;
+                history.append(&mut result)?;
                 called = true;
             }
             if !called {

@@ -1,7 +1,4 @@
-use crate::{
-    message::{Body, Part},
-    workspace,
-};
+use crate::workspace;
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use std::{
@@ -19,30 +16,12 @@ pub fn location(session: &Path, turn: u64) -> Result<PathBuf> {
     Ok(dir.join(stem).join(format!("{turn}.jsonl")))
 }
 
-fn user_input(body: &Body) -> Value {
-    match body {
-        Body::Text(text) => json!({"role":"user","content":text}),
-        Body::Content(parts) => {
-            let content: Vec<_> = parts
-                .iter()
-                .map(|part| match part {
-                    Part::Text { text } => json!({"type":"input_text","text":text}),
-                    Part::Image { path } => {
-                        json!({"type":"input_image","attachment":path,"detail":"auto"})
-                    }
-                })
-                .collect();
-            json!({"role":"user","content":content})
-        }
-    }
-}
-
 impl Journal {
     pub fn open(path: &Path) -> Result<Self> {
         Ok(Self(OpenOptions::new().append(true).open(path)?))
     }
 
-    pub fn create(session: &Path, body: &Body) -> Result<u64> {
+    pub fn create(session: &Path, content: Value) -> Result<u64> {
         let id = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_nanos() as u64;
@@ -55,7 +34,7 @@ impl Journal {
             .create_new(true)
             .mode(0o600)
             .open(path)?;
-        Self(file).append(&user_input(body))?;
+        Self(file).append(&json!({"role":"user","content":content}))?;
         Ok(id)
     }
 

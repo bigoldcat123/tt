@@ -5,7 +5,7 @@ use crate::{
     api::Config,
     clipboard::{self, Paste},
     images::{Draft, MARK, MAX_BYTES, MAX_COUNT},
-    message::{Kind, Part},
+    message::Kind,
     session::{self, Session},
     skills, workspace,
 };
@@ -13,6 +13,7 @@ use anyhow::{Result, ensure};
 use crossterm::event::{
     self, KeyCode as Key, KeyEvent, KeyEventKind, KeyModifiers as Mods, MouseEventKind,
 };
+use serde_json::{Value, json};
 use std::{
     borrow::Cow,
     path::{Path, PathBuf},
@@ -34,24 +35,10 @@ impl Editor {
         if self.images.is_empty() {
             return (Cow::Borrowed(&self.text), self.pos);
         }
-        let mut index = 0;
-        let mut text = String::new();
-        let mut cursor = 0;
-        for (offset, c) in self.text.char_indices() {
-            if offset == self.pos {
-                cursor = text.len();
-            }
-            if c == MARK {
-                index += 1;
-                text.push_str(&format!("[Image #{index}]"));
-            } else {
-                text.push(c);
-            }
-        }
-        if self.pos == self.text.len() {
-            cursor = text.len();
-        }
-        (Cow::Owned(text), cursor)
+        const IMAGE: &str = "[image]";
+        let cursor = self.pos
+            + self.text[..self.pos].matches(MARK).count() * (IMAGE.len() - MARK.len_utf8());
+        (Cow::Owned(self.text.replace(MARK, IMAGE)), cursor)
     }
 
     fn paste(&mut self, paste: Paste) -> Result<()> {
@@ -73,17 +60,17 @@ impl Editor {
         Ok(())
     }
 
-    fn parts(&self, dir: &Path) -> Result<Vec<Part>> {
+    fn content(&self, dir: &Path) -> Result<Value> {
         let mut parts = vec![];
         for (i, text) in self.text.split(MARK).enumerate() {
             if i > 0 {
                 parts.push(self.images[i - 1].save(dir)?);
             }
             if !text.is_empty() {
-                parts.push(Part::Text { text: text.into() });
+                parts.push(json!({"type":"input_text","text":text}));
             }
         }
-        Ok(parts)
+        Ok(Value::Array(parts))
     }
 
     fn remove(&mut self, start: usize, end: usize) {
@@ -289,7 +276,10 @@ impl App {
                 self.session
                     .append(Kind::User, self.editor.text.trim().into())?;
             } else {
-                self.session.append_parts(self.editor.parts(&self.dir)?)?;
+                self.session.append_user(
+                    self.editor.display().0.into_owned(),
+                    self.editor.content(&self.dir)?,
+                )?;
             }
             self.editor = Editor::default();
             self.status = "等待响应".into();
@@ -575,84 +565,87 @@ mod tests {
             MAX_BYTES,
         )?)?;
         editor.insert("右边");
-        assert_eq!(editor.display().0, "左边[Image #1][Image #2]右边");
+        assert_eq!(editor.display().0, "左边[image][image]右边");
         editor.key(Key::Left, false);
         editor.key(Key::Left, false);
         editor.key(Key::Backspace, false);
-        assert_eq!(editor.display().0, "左边[Image #1]右边");
+        assert_eq!(editor.display().0, "左边[image]右边");
         editor.key(Key::Left, false);
         editor.paste(clipboard::pasted(dir, dir, "one.png".into(), MAX_BYTES)?)?;
         editor.insert("中间");
-        assert_eq!(editor.display().0, "左边[Image #1]中间[Image #2]右边");
+        assert_eq!(editor.display().0, "左边[image]中间[image]右边");
         fs::remove_file(&first)?;
         fs::remove_file(&second)?;
         let mut s = Session::new(dir)?;
-        s.append_parts(editor.parts(dir)?)?;
-        assert_eq!(fs::read_dir(dir.join("attachments"))?.count(), 1);
-        let log = fs::read_to_string(&s.path)?;
-        assert!(log.contains("attachments/") && !log.contains("base64"));
-        let entry: serde_json::Value = serde_json::from_str(&log)?;
-        let attachment =
-            "attachments/431ced6916a2a21a156e38701afe55bbd7f88969fbbfc56d7fe099d47f265460.png";
+        s.append_user(editor.display().0.into_owned(), editor.content(dir)?)?;
+        let hash = "431ced6916a2a21a156e38701afe55bbd7f88969fbbfc56d7fe099d47f265460";
+        let url = format!("attachment://{hash}");
+        let data = format!("data:image/png;base64,{}", STANDARD.encode(&png));
+        let attachments = dir.join("attachments");
+        assert_eq!(fs::read_dir(&attachments)?.count(), 1);
+        assert_eq!(fs::read_to_string(attachments.join(hash))?, data);
+
+        let turn_id = s.history[0].turn.unwrap();
+        let entry: Value = serde_json::from_slice(&fs::read(&s.path)?)?;
         assert_eq!(
-            entry["content"],
-            serde_json::json!([
-                {"type":"text","text":"左边"}, {"type":"image","path":attachment},
-                {"type":"text","text":"中间"}, {"type":"image","path":attachment},
-                {"type":"text","text":"右边"}
-            ])
+            entry,
+            json!({"kind":"user","turn":turn_id,"text":"左边[image]中间[image]右边"})
         );
-        let journal = dir
-            .join("events")
-            .join(s.path.file_stem().unwrap())
-            .join(format!("{}.jsonl", entry["turn"]));
-        let input: serde_json::Value = serde_json::from_slice(&fs::read(journal)?)?;
+        let journal = crate::journal::location(&s.path, turn_id)?;
+        let input: Value = serde_json::from_slice(&fs::read(journal)?)?;
+        let image = json!({"type":"input_image","image_url":url,"detail":"auto"});
         assert_eq!(
-            input["content"][1],
-            serde_json::json!({
-                "type":"input_image","attachment":attachment,"detail":"auto"
-            })
+            input,
+            json!({"role":"user","content":[
+                {"type":"input_text","text":"左边"}, image,
+                {"type":"input_text","text":"中间"}, image,
+                {"type":"input_text","text":"右边"}
+            ]})
         );
         let path = s.path.clone();
         drop(s);
         let mut s = Session::load(path)?;
-        assert_eq!(s.history[0].display(), editor.display().0);
+        assert_eq!(s.history[0].text, editor.display().0);
         let mut turn = crate::history::History::load(&s.path, &false.into())?;
         let first = turn.input.items()?;
         let parts = first[0]["content"].as_array().unwrap();
         assert_eq!(parts.len(), 5);
         assert_eq!(parts[0]["text"], "左边");
-        assert_eq!(
-            parts[1]["image_url"],
-            format!("data:image/png;base64,{}", STANDARD.encode(&png))
-        );
+        assert_eq!(parts[1]["image_url"], data);
         assert_eq!(parts[2]["text"], "中间");
-        assert_eq!(parts[3]["type"], "input_image");
+        assert_eq!(parts[3], parts[1]);
         assert_eq!(parts[4]["text"], "右边");
         s.append(Kind::User, "再次查看".into())?;
         let mut turn = crate::history::History::load(&s.path, &false.into())?;
         assert_eq!(turn.input.items()?[0], first[0]);
-        assert!(turn.images.reread("0").is_err());
-        assert!(turn.images.reread("3").is_err());
-        turn.journal.append(&serde_json::json!({
+        assert!(turn.read_image("0").is_err());
+        assert!(turn.read_image("3").is_err());
+        turn.append(&mut json!({
             "type":"function_call","name":"read_image","arguments":r#"{"id":"2"}"#,"call_id":"img"
         }))?;
-        let mut result = serde_json::json!({"type":"function_call_output","call_id":"img","output":turn.images.reread("2")?});
-        turn.journal.append(&result)?;
-        turn.images.expand(&mut result)?;
+        let mut result = serde_json::json!({"type":"function_call_output","call_id":"img","output":turn.read_image("2")?});
+        assert_eq!(result["output"][0], image);
+        turn.append(&mut result)?;
         assert_eq!(result["output"][0], parts[3]);
+        let journal = crate::journal::location(&s.path, s.history.back().unwrap().turn.unwrap())?;
+        let on_disk = fs::read_to_string(journal)?;
+        assert!(!on_disk.contains("base64"));
+        let saved: Value = serde_json::from_str(on_disk.lines().last().unwrap())?;
+        assert_eq!(saved["output"][0], image);
+        assert!(turn.read_image("3").is_err());
         s.append(Kind::User, "继续".into())?;
         let restored = crate::history::History::load(&s.path, &false.into())?
             .input
             .items()?;
         assert_eq!(restored[3], result);
         assert_eq!(restored[4]["content"], "继续");
+        fs::remove_file(attachments.join(hash))?;
+        assert!(crate::history::History::load(&s.path, &false.into()).is_err());
         let mut other = Session::new(dir)?;
         other.append(Kind::User, "new".into())?;
         assert!(
             crate::history::History::load(&other.path, &false.into())?
-                .images
-                .reread("1")
+                .read_image("1")
                 .is_err()
         );
         Ok(())
