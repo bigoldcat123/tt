@@ -12,7 +12,7 @@ use std::{
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
-
+/// 一个运行的会话 负责持久化当前会话的UI层数据。
 pub struct Session {
     pub path: PathBuf,
     pub title: String,

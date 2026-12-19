@@ -80,6 +80,55 @@ impl Agent {
             .map_err(|_| anyhow::anyhow!("界面已关闭"))
     }
 
+    fn execute_tool(&self, root: &Path, name: &str, raw: &str) -> Result<String> {
+        let mut args: Value = serde_json::from_str(raw)?;
+        // Preview, approve and execute the same workspace-relative command.
+        if name == "shell" {
+            let command = args["command"].as_str().context("缺少参数 command")?;
+            let command = tools::without_workspace_cd(root, command).unwrap_or(command);
+            args = json!({"command":command});
+        }
+        let target = ["command", "path", "pattern", "url"]
+            .iter()
+            .find_map(|key| args[key].as_str())
+            .unwrap_or("");
+        self.record(Kind::Tool, format!("{name}  {}", clip(target, 180)))?;
+        let approve = |preview: &str| self.approve(preview);
+        tools::execute(
+            root,
+            name,
+            &args,
+            &self.stop,
+            if self.ask { Some(&approve) } else { None },
+        )
+    }
+
+    fn handle_function_call(&self, root: &Path, item: &Value) -> Result<Value> {
+        let call_id = item["call_id"].as_str().context("缺少 call_id")?;
+        let name = item["name"].as_str().context("缺少工具名称")?;
+        let raw = item["arguments"].as_str().context("缺少工具参数")?;
+        let output = match self.execute_tool(root, name, raw) {
+            Ok(output) if name == "todo" => {
+                self.record(Kind::Todo, output.clone())?;
+                output
+            }
+            Ok(output) => {
+                let summary = match name {
+                    "read" | "list" | "glob" | "grep" => format!("返回 {} 字节", output.len()),
+                    _ => clip(output.lines().next().unwrap_or("完成"), 160),
+                };
+                self.record(Kind::Tool, format!("↳ {summary}"))?;
+                output
+            }
+            Err(e) => {
+                let error = format!("错误  {e}");
+                self.record(Kind::Notice, clip(&error, 300))?;
+                error
+            }
+        };
+        Ok(json!({"type":"function_call_output","call_id":call_id,"output":output}))
+    }
+
     fn run(&self, config: &Config, root: &Path, session_path: &Path, todo: &str) -> Result<()> {
         let mut history = History::load(session_path, &self.stop)?;
         let instructions = format!(
@@ -104,70 +153,21 @@ impl Agent {
             let mut replied = false;
             for item in &items {
                 ensure!(!self.stop.load(Ordering::Relaxed), "已取消");
-                let result = match item["type"].as_str() {
+                match item["type"].as_str() {
                     Some("message") => {
                         let text = message(item);
                         if !text.is_empty() {
                             self.record(Kind::Assistant, text)?;
                             replied = true;
                         }
-                        continue;
                     }
                     Some("function_call") => {
-                        let call_id = item["call_id"].as_str().context("缺少 call_id")?;
-                        let name = item["name"].as_str().context("缺少工具名称")?;
-                        let raw = item["arguments"].as_str().context("缺少工具参数")?;
-                        let result = (|| -> Result<String> {
-                            let mut args: Value = serde_json::from_str(raw)?;
-                            // Preview, approve and execute the same workspace-relative command.
-                            if name == "shell" {
-                                let command =
-                                    args["command"].as_str().context("缺少参数 command")?;
-                                let command =
-                                    tools::without_workspace_cd(root, command).unwrap_or(command);
-                                args = json!({"command":command});
-                            }
-                            let target = ["command", "path", "pattern", "url"]
-                                .iter()
-                                .find_map(|key| args[key].as_str())
-                                .unwrap_or("");
-                            self.record(Kind::Tool, format!("{name}  {}", clip(target, 180)))?;
-                            let approve = |preview: &str| self.approve(preview);
-                            tools::execute(
-                                root,
-                                name,
-                                &args,
-                                &self.stop,
-                                if self.ask { Some(&approve) } else { None },
-                            )
-                        })();
-                        let output = match result {
-                            Ok(s) => {
-                                if name == "todo" {
-                                    self.record(Kind::Todo, s.clone())?;
-                                } else {
-                                    let summary = match name {
-                                        "read" | "list" | "glob" | "grep" => {
-                                            format!("返回 {} 字节", s.len())
-                                        }
-                                        _ => clip(s.lines().next().unwrap_or("完成"), 160),
-                                    };
-                                    self.record(Kind::Tool, format!("↳ {summary}"))?;
-                                }
-                                s
-                            }
-                            Err(e) => {
-                                let error = format!("错误  {e}");
-                                self.record(Kind::Notice, clip(&error, 300))?;
-                                error
-                            }
-                        };
-                        json!({"type":"function_call_output","call_id":call_id,"output":output})
+                        let result = self.handle_function_call(root, item)?;
+                        history.append(&result)?;
+                        called = true;
                     }
-                    _ => continue,
-                };
-                history.append(&result)?;
-                called = true;
+                    _ => {}
+                }
             }
             if !called {
                 ensure!(replied, "模型没有返回文本或工具调用");
