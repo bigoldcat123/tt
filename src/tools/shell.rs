@@ -15,7 +15,7 @@ pub(super) const TOOL: Tool = Tool {
     description: "Run a non-interactive POSIX command in a fresh /bin/sh from the workspace root. Timeout 60s. Returns exit status, stdout and stderr.",
     fields: &[(
         "command",
-        "Pass the command directly to sh -c. Use relative paths and omit cd to the workspace root.",
+        "Pass the command directly to sh -c. Use relative paths.",
     )],
     requires_approval: true,
     run,
@@ -28,29 +28,6 @@ fn run(call: &Call<'_>) -> Result<String> {
         call.stop,
         Duration::from_secs(60),
     )
-}
-
-// Match only a literal workspace path. Keep expansions and the command body intact.
-pub fn without_workspace_cd<'a>(root: &Path, command: &'a str) -> Option<&'a str> {
-    let path = root.to_str()?;
-    let blanks = [' ', '\t'];
-    let args = command
-        .trim_start_matches(blanks)
-        .strip_prefix("cd ")?
-        .trim_start_matches(blanks);
-    let rest = match args.chars().next()? {
-        '\'' if !path.contains('\'') => args[1..].strip_prefix(path)?.strip_prefix('\'')?,
-        '"' if !path.contains(['"', '$', '`', '\\']) => {
-            args[1..].strip_prefix(path)?.strip_prefix('"')?
-        }
-        _ => args.strip_prefix(shell_words::quote(path).as_ref())?,
-    };
-    let rest = rest.trim_start_matches(blanks);
-    let body = rest
-        .strip_prefix("&&")
-        .or_else(|| rest.strip_prefix("& "))?
-        .trim_start_matches(blanks);
-    (!body.is_empty() && !body.starts_with(['-', '&', '|', ';', '#'])).then_some(body)
 }
 
 struct Capture {
@@ -205,40 +182,5 @@ mod tests {
                 run_command(Path::new("."), "sleep 5", &stop, Duration::from_secs(60)).is_err()
             );
         });
-    }
-
-    #[test]
-    fn only_strips_literal_workspace_cd() {
-        let root = Path::new("/tmp/project");
-        for prefix in [
-            "cd /tmp/project && ",
-            "cd '/tmp/project' & ",
-            "cd \"/tmp/project\"&&",
-        ] {
-            let body = "printf '%s' \"$PWD\" && cat 'my file'";
-            assert_eq!(
-                without_workspace_cd(root, &format!("{prefix}{body}")),
-                Some(body)
-            );
-        }
-        for command in [
-            "cd /tmp/project/sub && pwd",
-            "cd /tmp/project2 && pwd",
-            "cd sub && pwd",
-            "cd /tmp/project || exit",
-            "cd /tmp/project &> log",
-            "echo 'cd /tmp/project && pwd'",
-        ] {
-            assert_eq!(without_workspace_cd(root, command), None);
-        }
-        let special = Path::new("/tmp/$USER dir");
-        assert_eq!(
-            without_workspace_cd(special, "cd '/tmp/$USER dir' && pwd"),
-            Some("pwd")
-        );
-        assert_eq!(
-            without_workspace_cd(special, "cd \"/tmp/$USER dir\" && pwd"),
-            None
-        );
     }
 }

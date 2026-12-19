@@ -9,8 +9,6 @@ mod todo;
 mod web_fetch;
 mod write;
 
-pub use shell::without_workspace_cd;
-
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
