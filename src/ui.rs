@@ -548,7 +548,7 @@ mod tests {
     }
 
     #[test]
-    fn paste_edit_persist_and_reread() -> Result<()> {
+    fn paste_edit_persist_and_replay() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let dir = tmp.path();
         let first = dir.join("one.png");
@@ -617,37 +617,12 @@ mod tests {
         assert_eq!(parts[4]["text"], "右边");
         s.append(Kind::User, "再次查看".into())?;
         let mut turn = crate::history::History::load(&s.path, &false.into())?;
-        assert_eq!(turn.input.items()?[0], first[0]);
-        assert!(turn.read_image("0").is_err());
-        assert!(turn.read_image("3").is_err());
-        turn.append(&mut json!({
-            "type":"function_call","name":"read_image","arguments":r#"{"id":"2"}"#,"call_id":"img"
-        }))?;
-        let mut result = serde_json::json!({"type":"function_call_output","call_id":"img","output":turn.read_image("2")?});
-        assert_eq!(result["output"][0], image);
-        turn.append(&mut result)?;
-        assert_eq!(result["output"][0], parts[3]);
-        let journal = crate::journal::location(&s.path, s.history.back().unwrap().turn.unwrap())?;
-        let on_disk = fs::read_to_string(journal)?;
-        assert!(!on_disk.contains("base64"));
-        let saved: Value = serde_json::from_str(on_disk.lines().last().unwrap())?;
-        assert_eq!(saved["output"][0], image);
-        assert!(turn.read_image("3").is_err());
-        s.append(Kind::User, "继续".into())?;
-        let restored = crate::history::History::load(&s.path, &false.into())?
-            .input
-            .items()?;
-        assert_eq!(restored[3], result);
-        assert_eq!(restored[4]["content"], "继续");
+        assert_eq!(
+            turn.input.items()?,
+            json!([first[0], {"role":"user","content":"再次查看"}])
+        );
         fs::remove_file(attachments.join(hash))?;
         assert!(crate::history::History::load(&s.path, &false.into()).is_err());
-        let mut other = Session::new(dir)?;
-        other.append(Kind::User, "new".into())?;
-        assert!(
-            crate::history::History::load(&other.path, &false.into())?
-                .read_image("1")
-                .is_err()
-        );
         Ok(())
     }
 

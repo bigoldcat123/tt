@@ -33,11 +33,6 @@ pub fn schema() -> Vec<Value> {
     }
     let path = ("path", "Workspace-relative path");
     vec![
-        tool(
-            "read_image",
-            "Load a previous image from this conversation using its read_image id.",
-            &[("id", "Decimal image ID from a past image reference")],
-        ),
         tool("list", "List directory entries. Use . for root.", &[path]),
         tool(
             "read",

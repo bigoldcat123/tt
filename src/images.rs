@@ -34,10 +34,6 @@ fn format(bytes: &[u8]) -> Result<&'static str> {
     }
 }
 
-fn image_part(url: &str) -> Value {
-    json!({"type":"input_image","image_url":url,"detail":"auto"})
-}
-
 fn load(path: &Path, limit: usize) -> Result<Vec<u8>> {
     let meta = path
         .metadata()
@@ -113,85 +109,50 @@ impl Draft {
                 return Err(e.error.into());
             }
         }
-        Ok(image_part(&format!("attachment://{}", self.hash)))
+        Ok(
+            json!({"type":"input_image","image_url":format!("attachment://{}", self.hash),"detail":"auto"}),
+        )
     }
 }
 
-pub struct Images {
-    dir: PathBuf,
-    history: Vec<String>,
+fn resolve(dir: &Path, url: &str) -> Result<String> {
+    let hash = url
+        .strip_prefix("attachment://")
+        .context("无效的附件引用")?;
+    ensure!(
+        hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
+        "无效的附件名称"
+    );
+    let path = workspace::checked(dir, &format!("attachments/{hash}"), false)
+        .with_context(|| format!("无法读取附件 {hash}"))?;
+    let meta = path.symlink_metadata()?;
+    ensure!(
+        meta.is_file() && meta.len() <= (MAX_BYTES.div_ceil(3) * 4 + 32) as u64,
+        "无效的附件"
+    );
+    let data = fs::read_to_string(path)?;
+    let (mime, body) = data.split_once(";base64,").context("无效的图片附件")?;
+    ensure!(
+        matches!(
+            mime,
+            "data:image/png" | "data:image/jpeg" | "data:image/webp" | "data:image/gif"
+        ) && !body.is_empty()
+            && body.len().is_multiple_of(4),
+        "无效的图片附件"
+    );
+    Ok(data)
 }
 
-impl Images {
-    pub fn new(dir: &Path) -> Self {
-        Self {
-            dir: dir.to_owned(),
-            history: Vec::new(),
-        }
-    }
-
-    fn resolve(&self, url: &str) -> Result<String> {
-        let hash = url
-            .strip_prefix("attachment://")
-            .context("无效的附件引用")?;
-        ensure!(
-            hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
-            "无效的附件名称"
-        );
-        let path = workspace::checked(&self.dir, &format!("attachments/{hash}"), false)
-            .with_context(|| format!("无法读取附件 {hash}"))?;
-        let meta = path.symlink_metadata()?;
-        ensure!(
-            meta.is_file() && meta.len() <= (MAX_BYTES.div_ceil(3) * 4 + 32) as u64,
-            "无效的附件"
-        );
-        let data = fs::read_to_string(path)?;
-        let (mime, body) = data.split_once(";base64,").context("无效的图片附件")?;
-        ensure!(
-            matches!(
-                mime,
-                "data:image/png" | "data:image/jpeg" | "data:image/webp" | "data:image/gif"
-            ) && !body.is_empty()
-                && body.len().is_multiple_of(4),
-            "无效的图片附件"
-        );
-        Ok(data)
-    }
-
-    // Keep references in the journal. Only resolve actual image parts for the API.
-    pub fn expand(&mut self, item: &mut Value) -> Result<()> {
-        let user = item["role"] == "user";
-        let field = if user {
-            "content"
-        } else if item["type"] == "function_call_output" {
-            "output"
-        } else {
-            return Ok(());
-        };
-        if let Some(parts) = item.get_mut(field).and_then(Value::as_array_mut) {
-            for part in parts {
-                if part["type"] != "input_image" {
-                    continue;
-                }
+pub fn resolve_attachments(dir: &Path, item: &mut Value) -> Result<()> {
+    if let Some(parts) = item.get_mut("content").and_then(Value::as_array_mut) {
+        for part in parts {
+            if part["type"] == "input_image" {
                 let url = part["image_url"].as_str().context("缺少图片引用")?;
-                let data = self.resolve(url)?;
-                if user {
-                    self.history.push(url.into());
-                }
-                part["image_url"] = Value::String(data);
+                part["image_url"] = Value::String(resolve(dir, url)?);
             }
         }
-        Ok(())
     }
-
-    pub fn reread(&self, id: &str) -> Result<Value> {
-        let i = id
-            .parse::<usize>()?
-            .checked_sub(1)
-            .context("图片编号从 1 开始")?;
-        let url = self.history.get(i).context("当前对话无此历史图片")?;
-        Ok(Value::Array(vec![image_part(url)]))
-    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -201,20 +162,18 @@ mod tests {
     #[test]
     fn only_image_parts_resolve_local_references() -> Result<()> {
         let tmp = tempfile::tempdir()?;
-        let mut images = Images::new(tmp.path());
         let text = "[image] attachment://../other";
         let mut item = json!({"role":"user","content":[{"type":"input_text","text":text}]});
-        images.expand(&mut item)?;
+        resolve_attachments(tmp.path(), &mut item)?;
         assert_eq!(item["content"][0]["text"], text);
-        assert!(images.reread("1").is_err());
-        assert!(images.resolve("attachment://../other").is_err());
+        assert!(resolve(tmp.path(), "attachment://../other").is_err());
 
         let hash = "a".repeat(64);
         let url = format!("attachment://{hash}");
         let dir = tmp.path().join("attachments");
         fs::create_dir(&dir)?;
         fs::write(dir.join(&hash), "invalid")?;
-        assert!(images.resolve(&url).is_err());
+        assert!(resolve(tmp.path(), &url).is_err());
         Ok(())
     }
 }

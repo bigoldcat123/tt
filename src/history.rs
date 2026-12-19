@@ -1,7 +1,7 @@
 // The UI transcript is bounded. The model input is reconstructed from the
 // entire append-only transcript and its per-turn protocol journals.
 use crate::{
-    images::Images,
+    images::resolve_attachments,
     journal::{self, Journal},
     message::{Entry, Kind},
 };
@@ -16,19 +16,16 @@ use std::{
 
 pub struct Input {
     data: tempfile::SpooledTempFile,
-    images: Images,
 }
 
 impl Input {
     fn new(dir: &Path) -> Self {
         Self {
             data: tempfile::spooled_tempfile_in(256 * 1024, dir),
-            images: Images::new(dir),
         }
     }
 
-    fn push(&mut self, item: &mut Value) -> Result<()> {
-        self.images.expand(item)?;
+    fn push(&mut self, item: &Value) -> Result<()> {
         if self.data.seek(SeekFrom::End(0))? > 0 {
             self.data.write_all(b",")?;
         }
@@ -78,7 +75,7 @@ impl History {
             }
             let id = entry.turn.context("会话缺少轮次编号")?;
             let journal = journal::location(path, id)?;
-            replay(&journal, &mut input, stop)
+            replay(dir, &journal, &mut input, stop)
                 .with_context(|| format!("无法恢复完整历史 {}", journal.display()))?;
             current = Some(journal);
         }
@@ -86,18 +83,14 @@ impl History {
         Ok(Self { input, journal })
     }
 
-    pub fn append(&mut self, item: &mut Value) -> Result<()> {
+    pub fn append(&mut self, item: &Value) -> Result<()> {
         self.journal.append(item)?;
         self.input.push(item)
-    }
-
-    pub fn read_image(&self, id: &str) -> Result<Value> {
-        self.input.images.reread(id)
     }
 }
 
 /// relay event
-fn replay(path: &Path, input: &mut Input, stop: &AtomicBool) -> Result<()> {
+fn replay(dir: &Path, path: &Path, input: &mut Input, stop: &AtomicBool) -> Result<()> {
     let mut pending = Vec::new();
     let mut seen_input = false;
     journal::read(path, |mut item| {
@@ -105,7 +98,8 @@ fn replay(path: &Path, input: &mut Input, stop: &AtomicBool) -> Result<()> {
         if item["role"] == "user" {
             ensure!(!seen_input, "重复用户输入");
             seen_input = true;
-            return input.push(&mut item);
+            resolve_attachments(dir, &mut item)?;
+            return input.push(&item);
         }
         ensure!(seen_input, "缺少用户输入");
         match item["type"].as_str() {
@@ -126,12 +120,12 @@ fn replay(path: &Path, input: &mut Input, stop: &AtomicBool) -> Result<()> {
                 "无效的上下文项"
             ),
         }
-        input.push(&mut item)
+        input.push(&item)
     })?;
     ensure!(seen_input, "缺少用户输入");
     // A crash or cancellation must not trigger another execution of a side effect.
     for id in pending {
-        input.push(&mut json!({"type":"function_call_output","call_id":id,
+        input.push(&json!({"type":"function_call_output","call_id":id,
             "output":"Interrupted. No result was recorded. Execution status unknown. Do not automatically retry."}))?;
     }
     Ok(())
