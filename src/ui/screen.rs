@@ -1,5 +1,5 @@
-use super::{App, Kind, skills};
-use crate::api::Effort;
+use super::App;
+use crate::{api::Effort, message::Kind, skills};
 use crossterm::{
     cursor::{Hide, MoveTo, Show},
     event::{DisableBracketedPaste, EnableBracketedPaste, MouseButton, MouseEvent, MouseEventKind},
@@ -261,13 +261,7 @@ fn skill_rows(rows: &mut Vec<Row>, list: &skills::Listing, width: usize) {
         let prefix = format!("  {:>digits$}. ", index + 1);
         skill_field(rows, AQUA, &skill.name, &prefix, available);
         skill_field(rows, PLAIN, &skill.description, &indent, available.min(96));
-        skill_field(
-            rows,
-            SOFT,
-            &format!("{}/SKILL.md", skill.path),
-            &indent,
-            available,
-        );
+        skill_field(rows, SOFT, &skill.path, &indent, available);
     }
     if list.truncated {
         rows.push((GOLD, "  结果已截断，请用 /skills 关键词 筛选".into()));

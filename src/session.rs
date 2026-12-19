@@ -1,95 +1,16 @@
-use crate::{history::Journal, images::Part};
-use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
-use std::borrow::Cow;
+use crate::{
+    journal::Journal,
+    message::{Body, Entry, Kind, Part},
+};
+use anyhow::{Context, Result};
 use std::{
     collections::VecDeque,
     fs::{self, File, OpenOptions},
     io::{BufRead, BufReader, Write},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
-
-#[derive(Serialize, Deserialize, Debug, PartialEq)]
-#[serde(rename_all = "snake_case")]
-pub enum Kind {
-    User,
-    Assistant,
-    Tool,
-    Todo,
-    Notice,
-}
-
-#[derive(Serialize, Deserialize, Debug)]
-pub struct Entry {
-    pub kind: Kind,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub turn: Option<u64>,
-    #[serde(flatten)]
-    body: Body,
-}
-
-#[derive(Serialize, Deserialize, Debug)]
-#[serde(rename_all = "snake_case")]
-enum Body {
-    Text(String),
-    Content(Vec<Part>),
-}
-
-impl Entry {
-    pub fn user_input(&self) -> Value {
-        match &self.body {
-            Body::Text(text) => json!({"role":"user","content":text}),
-            Body::Content(parts) => {
-                let content: Vec<_> = parts
-                    .iter()
-                    .map(|part| match part {
-                        Part::Text { text } => json!({"type":"input_text","text":text}),
-                        Part::Image { path } => {
-                            json!({"type":"input_image","attachment":path,"detail":"auto"})
-                        }
-                    })
-                    .collect();
-                json!({"role":"user","content":content})
-            }
-        }
-    }
-
-    pub fn display(&self) -> Cow<'_, str> {
-        match &self.body {
-            Body::Text(text) => Cow::Borrowed(text),
-            Body::Content(parts) => {
-                let mut index = 0;
-                let mut text = String::new();
-                for part in parts {
-                    match part {
-                        Part::Text { text: s } => text.push_str(s),
-                        Part::Image { .. } => {
-                            index += 1;
-                            text.push_str(&format!("[Image #{index}]"));
-                        }
-                    }
-                }
-                Cow::Owned(text)
-            }
-        }
-    }
-
-    fn size(&self) -> usize {
-        match &self.body {
-            Body::Text(s) => s.len(),
-            Body::Content(parts) => parts
-                .iter()
-                .map(|p| match p {
-                    Part::Text { text } => text.len(),
-                    Part::Image { path } => path.len() + 32,
-                })
-                .sum(),
-        }
-    }
-}
 
 pub struct Session {
     pub path: PathBuf,
@@ -105,54 +26,6 @@ impl Drop for Session {
         // A concurrently spawning child can briefly hold a copy of this descriptor.
         let _ = self.log.unlock();
     }
-}
-
-pub fn state_dir(root: &Path) -> Result<PathBuf> {
-    let dir = root.join(".tt");
-    private_dir(&dir).with_context(|| format!("无法打开工作目录的会话目录 {}", dir.display()))?;
-    // This rule hides both the state and the rule itself from Git in any project.
-    match File::create_new(dir.join(".gitignore")) {
-        Ok(mut f) => f.write_all(b"*\n")?,
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(e.into()),
-    }
-    Ok(dir)
-}
-
-pub fn private_dir(dir: &Path) -> Result<()> {
-    match fs::DirBuilder::new().mode(0o700).create(dir) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            ensure!(
-                dir.symlink_metadata()?.is_dir(),
-                "{} 必须是实际目录，不能是符号链接",
-                dir.display()
-            );
-        }
-        Err(e) => return Err(e.into()),
-    }
-    Ok(())
-}
-
-// A marker in the workspace state directory enables per-action approval.
-pub fn approval_required(dir: &Path) -> Result<bool> {
-    Ok(dir.join("require-approval").try_exists()?)
-}
-
-pub fn set_approval(dir: &Path, enabled: bool) -> Result<()> {
-    let path = dir.join("require-approval");
-    if enabled {
-        OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .open(path)?;
-    } else if let Err(e) = fs::remove_file(path)
-        && e.kind() != std::io::ErrorKind::NotFound
-    {
-        return Err(e.into());
-    }
-    Ok(())
 }
 
 pub fn list(dir: &Path) -> Result<Vec<(PathBuf, String)>> {
@@ -266,7 +139,7 @@ impl Session {
 
     fn record(&mut self, mut entry: Entry) -> Result<()> {
         if entry.kind == Kind::User {
-            entry.turn = Some(Journal::create(&self.path, &entry)?);
+            entry.turn = Some(Journal::create(&self.path, &entry.body)?);
         }
         let mut data = serde_json::to_vec(&entry)?;
         data.push(b'\n');
@@ -279,6 +152,9 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::workspace::state_dir;
+    use serde_json::json;
+
     #[test]
     fn state_follows_workspace_and_rejects_symlinks() -> Result<()> {
         use std::os::unix::fs::{PermissionsExt, symlink};
@@ -306,6 +182,8 @@ mod tests {
     fn only_sessions_with_a_turn_journal_are_resumed() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let dir = state_dir(tmp.path())?;
+        crate::workspace::set_approval(&dir, true)?;
+        assert!(list(&dir)?.is_empty());
         let unlinked = dir.join("1.jsonl");
         let data = r#"{"kind":"user","text":"no events"}"#;
         fs::write(&unlinked, data)?;
@@ -315,27 +193,6 @@ mod tests {
         session.append(Kind::User, "new".into())?;
         assert_eq!(list(&dir)?, vec![(session.path.clone(), "new".into())]);
         assert_eq!(fs::read_to_string(unlinked)?, data);
-        Ok(())
-    }
-
-    #[test]
-    fn approval_is_opt_in_per_workspace() -> Result<()> {
-        let tmp = tempfile::tempdir()?;
-        let root_a = tmp.path().join("a");
-        let root_b = tmp.path().join("b");
-        fs::create_dir(&root_a)?;
-        fs::create_dir(&root_b)?;
-        let a = state_dir(&root_a)?;
-        let b = state_dir(&root_b)?;
-        assert!(!approval_required(&a)?);
-        set_approval(&a, true)?;
-        set_approval(&a, true)?;
-        assert!(approval_required(&state_dir(&root_a)?)?);
-        assert!(!approval_required(&b)?);
-        assert!(list(&a)?.is_empty());
-        set_approval(&a, false)?;
-        set_approval(&a, false)?;
-        assert!(!approval_required(&a)?);
         Ok(())
     }
 

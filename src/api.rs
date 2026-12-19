@@ -1,4 +1,4 @@
-use crate::history::{Input, Journal};
+use crate::history::Input;
 use anyhow::{Context, Result, bail, ensure};
 use curl::easy::{Easy, List};
 use serde_json::{Value, json};
@@ -80,7 +80,6 @@ impl Config {
     pub fn request(
         &self,
         input: &mut Input,
-        journal: &mut Journal,
         instructions: &str,
         tools: &[Value],
         stop: &AtomicBool,
@@ -93,7 +92,6 @@ impl Config {
             "include":["reasoning.encrypted_content"],
             "instructions":instructions,"tools":tools
         });
-        journal.request(&options, input.count)?;
         let (length, mut payload) = input.payload(&options)?;
         let mut http = Easy::new();
         http.url(&self.url)?;
@@ -109,10 +107,7 @@ impl Config {
         http.http_headers(headers)?;
         http.post(true)?;
         http.post_field_size(length)?;
-        let mut stream = Stream {
-            journal: Some(journal),
-            ..Stream::default()
-        };
+        let mut stream = Stream::default();
         let mut failure = None;
         let result = {
             let mut transfer = http.transfer();
@@ -152,8 +147,7 @@ impl Config {
 }
 
 #[derive(Default)]
-struct Stream<'a> {
-    journal: Option<&'a mut Journal>,
+struct Stream {
     pending: Vec<u8>,
     data: String,
     other: Vec<u8>,
@@ -161,7 +155,7 @@ struct Stream<'a> {
     received: usize,
 }
 
-impl Stream<'_> {
+impl Stream {
     fn feed(&mut self, bytes: &[u8], delta: &mut impl FnMut(&str)) -> Result<()> {
         self.received += bytes.len();
         ensure!(self.received <= 8 * 1024 * 1024, "响应超过 8 MiB");
@@ -194,9 +188,6 @@ impl Stream<'_> {
     }
 
     fn event(&mut self, mut event: Value, delta: &mut impl FnMut(&str)) -> Result<()> {
-        if let Some(journal) = &mut self.journal {
-            journal.event(&event)?;
-        }
         match event["type"].as_str().unwrap_or("") {
             "response.output_text.delta" | "response.refusal.delta" => {
                 if let Some(text) = event["delta"].as_str() {

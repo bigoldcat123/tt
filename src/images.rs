@@ -1,6 +1,6 @@
+use crate::{message::Part, workspace};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -13,13 +13,6 @@ use tempfile::NamedTempFile;
 pub const MAX_COUNT: usize = 16;
 pub const MAX_BYTES: usize = 16 * 1024 * 1024;
 pub const MARK: char = '\u{fffc}';
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum Part {
-    Text { text: String },
-    Image { path: String },
-}
 
 fn format(bytes: &[u8]) -> Result<&'static str> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
@@ -95,7 +88,7 @@ impl Draft {
     }
 
     pub fn save(&self, dir: &Path) -> Result<Part> {
-        crate::session::private_dir(&dir.join("attachments"))?;
+        workspace::private_dir(&dir.join("attachments"))?;
         let destination = dir.join(&self.path);
         match fs::hard_link(self.file.path(), &destination) {
             Ok(()) => {}

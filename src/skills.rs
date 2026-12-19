@@ -1,4 +1,7 @@
-use super::{LIMIT, checked, clip, open_text};
+use crate::{
+    text::clip,
+    workspace::{checked, open_text},
+};
 use anyhow::Result;
 use serde::Serialize;
 use std::{
@@ -7,6 +10,7 @@ use std::{
 };
 use walkdir::WalkDir;
 
+const LIMIT: usize = 16 * 1024;
 const DIR: &str = ".agents";
 
 #[derive(Serialize)]
@@ -78,7 +82,7 @@ fn discover(root: &Path) -> impl Iterator<Item = Skill> {
             Some(Skill {
                 name: field(&header, "name:").unwrap_or_else(|| fallback.into()),
                 description: field(&header, "description:").unwrap_or_default(),
-                path: dir.to_str()?.to_owned(),
+                path: path.to_str()?.to_owned(),
             })
         })
 }
@@ -93,15 +97,14 @@ pub fn list(root: &Path, query: &str) -> Listing {
     let mut items = Vec::new();
     let mut remaining = LIMIT;
     for skill in discover(root) {
-        let path = format!("{}/SKILL.md", skill.path);
         if !query.is_empty()
-            && ![&skill.name, &skill.description, &path]
+            && ![&skill.name, &skill.description, &skill.path]
                 .iter()
                 .any(|s| s.to_lowercase().contains(&query))
         {
             continue;
         }
-        let size = skill.name.len() + skill.description.len() + path.len();
+        let size = skill.name.len() + skill.description.len() + skill.path.len();
         if size > remaining && !items.is_empty() {
             return Listing {
                 items,
@@ -126,7 +129,6 @@ pub fn catalog(root: &Path) -> Vec<Skill> {
     discover(root)
         .take(200)
         .map(|mut skill| {
-            skill.path.push_str("/SKILL.md");
             skill.name = clip(&skill.name, 128);
             skill.description = clip(&skill.description, 512);
             skill

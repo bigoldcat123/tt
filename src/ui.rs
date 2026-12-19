@@ -4,9 +4,10 @@ use crate::{
     agent::{self, Event, Job},
     api::Config,
     clipboard::{self, Paste},
-    images::{Draft, MARK, MAX_BYTES, MAX_COUNT, Part},
-    session::{self, Kind, Session},
-    tools::skills,
+    images::{Draft, MARK, MAX_BYTES, MAX_COUNT},
+    message::{Kind, Part},
+    session::{self, Session},
+    skills, workspace,
 };
 use anyhow::{Result, ensure};
 use crossterm::event::{
@@ -157,7 +158,7 @@ struct App {
 
 impl App {
     fn open(root: PathBuf) -> Result<Self> {
-        let dir = session::state_dir(&root)?;
+        let dir = workspace::state_dir(&root)?;
         let session = Session::resume(&dir)?;
         let config = Config::load();
         let note = config
@@ -217,11 +218,11 @@ impl App {
         let mut args = command.split_whitespace().skip(1);
         match (args.next(), args.next()) {
             (None, None) => {}
-            (Some("on"), None) => session::set_approval(&self.dir, true)?,
-            (Some("off"), None) => session::set_approval(&self.dir, false)?,
+            (Some("on"), None) => workspace::set_approval(&self.dir, true)?,
+            (Some("off"), None) => workspace::set_approval(&self.dir, false)?,
             _ => return Ok("用法  /approval [on|off]".into()),
         }
-        Ok(if session::approval_required(&self.dir)? {
+        Ok(if workspace::approval_required(&self.dir)? {
             "当前目录已开启确认。写入、编辑、Shell 和网页请求需逐次允许。\n/approval off 恢复完全访问"
                 .into()
         } else {
@@ -283,7 +284,7 @@ impl App {
         self.clear_note();
         let result = (|| -> Result<()> {
             self.config.validate()?;
-            let ask = session::approval_required(&self.dir)?;
+            let ask = workspace::approval_required(&self.dir)?;
             if self.editor.images.is_empty() {
                 self.session
                     .append(Kind::User, self.editor.text.trim().into())?;
@@ -509,7 +510,7 @@ mod tests {
         app.command("/skills release")?;
         assert_eq!(
             app.skill_list.as_ref().unwrap().items[0].path,
-            ".agents/release"
+            ".agents/release/SKILL.md"
         );
         fs::remove_file(local.join("SKILL.md"))?;
         let dir = app.root.join(".agents/skills/check");
@@ -523,7 +524,7 @@ mod tests {
             let skill = &app.skill_list.as_ref().unwrap().items[0];
             assert_eq!(skill.name, "Review");
             assert_eq!(skill.description, "检查代码");
-            assert_eq!(skill.path, ".agents/skills/check");
+            assert_eq!(skill.path, ".agents/skills/check/SKILL.md");
         }
         app.command("/skills missing")?;
         assert!(app.skill_list.is_none());
@@ -590,6 +591,28 @@ mod tests {
         assert_eq!(fs::read_dir(dir.join("attachments"))?.count(), 1);
         let log = fs::read_to_string(&s.path)?;
         assert!(log.contains("attachments/") && !log.contains("base64"));
+        let entry: serde_json::Value = serde_json::from_str(&log)?;
+        let attachment =
+            "attachments/431ced6916a2a21a156e38701afe55bbd7f88969fbbfc56d7fe099d47f265460.png";
+        assert_eq!(
+            entry["content"],
+            serde_json::json!([
+                {"type":"text","text":"左边"}, {"type":"image","path":attachment},
+                {"type":"text","text":"中间"}, {"type":"image","path":attachment},
+                {"type":"text","text":"右边"}
+            ])
+        );
+        let journal = dir
+            .join("events")
+            .join(s.path.file_stem().unwrap())
+            .join(format!("{}.jsonl", entry["turn"]));
+        let input: serde_json::Value = serde_json::from_slice(&fs::read(journal)?)?;
+        assert_eq!(
+            input["content"][1],
+            serde_json::json!({
+                "type":"input_image","attachment":attachment,"detail":"auto"
+            })
+        );
         let path = s.path.clone();
         drop(s);
         let mut s = Session::load(path)?;
@@ -611,11 +634,11 @@ mod tests {
         assert_eq!(turn.input.items()?[0], first[0]);
         assert!(turn.images.reread("0").is_err());
         assert!(turn.images.reread("3").is_err());
-        turn.journal.event(&serde_json::json!({"type":"response.completed","response":{"output":[
-            {"type":"function_call","name":"read_image","arguments":r#"{"id":"2"}"#,"call_id":"img"}
-        ]}}))?;
+        turn.journal.append(&serde_json::json!({
+            "type":"function_call","name":"read_image","arguments":r#"{"id":"2"}"#,"call_id":"img"
+        }))?;
         let mut result = serde_json::json!({"type":"function_call_output","call_id":"img","output":turn.images.reread("2")?});
-        turn.journal.tool(&result)?;
+        turn.journal.append(&result)?;
         turn.images.expand(&mut result)?;
         assert_eq!(result["output"][0], parts[3]);
         s.append(Kind::User, "继续".into())?;

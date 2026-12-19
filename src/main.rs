@@ -3,9 +3,14 @@ mod api;
 mod clipboard;
 mod history;
 mod images;
+mod journal;
+mod message;
 mod session;
+mod skills;
+mod text;
 mod tools;
 mod ui;
+mod workspace;
 
 use anyhow::{Context, Result, ensure};
 use std::{

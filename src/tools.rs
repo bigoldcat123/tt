@@ -1,23 +1,25 @@
 mod shell;
-pub mod skills;
 
+use crate::{
+    text::clip,
+    workspace::{MAX_FILE, checked, open_text},
+};
 use anyhow::{Context, Result, bail, ensure};
 use curl::easy::Easy;
 use glob::{MatchOptions, Pattern};
 use regex_lite::Regex;
 use serde_json::{Value, json};
 use std::{
-    fs::{self, File},
-    io::{self, Read, Write},
+    fs,
+    io::{Read, Write},
     os::unix::fs::MetadataExt,
-    path::{Component, Path, PathBuf},
+    path::Path,
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 use walkdir::WalkDir;
 
 const LIMIT: usize = 16 * 1024;
-const MAX_FILE: u64 = 2 * 1024 * 1024;
 
 pub fn schema() -> Vec<Value> {
     fn tool(name: &str, description: &str, fields: &[(&str, &str)]) -> Value {
@@ -84,40 +86,6 @@ pub fn schema() -> Vec<Value> {
             &[("items", "Full Markdown checklist, empty to clear")],
         ),
     ]
-}
-
-pub fn clip(text: &str, limit: usize) -> String {
-    if text.len() <= limit {
-        return text.to_owned();
-    }
-    format!("{}… [截断]", &text[..text.floor_char_boundary(limit)])
-}
-
-fn checked(root: &Path, name: &str, create: bool) -> Result<PathBuf> {
-    ensure!(!name.is_empty(), "路径不能为空");
-    let mut p = root.to_owned();
-    for component in Path::new(name).components() {
-        match component {
-            Component::CurDir => continue,
-            Component::Normal(part) => p.push(part),
-            _ => bail!("仅允许工作目录内的相对路径"),
-        }
-        match p.symlink_metadata() {
-            Ok(meta) => ensure!(!meta.is_symlink(), "不允许经过符号链接"),
-            Err(e) if e.kind() == io::ErrorKind::NotFound && create => {}
-            Err(e) => return Err(e.into()),
-        }
-    }
-    Ok(p)
-}
-
-fn open_text(p: &Path) -> Result<File> {
-    let meta = p.symlink_metadata()?;
-    ensure!(
-        meta.is_file() && meta.len() <= MAX_FILE,
-        "只支持 2 MiB 以内的普通文件"
-    );
-    Ok(File::open(p)?)
 }
 
 fn load(p: &Path) -> Result<String> {
@@ -353,7 +321,7 @@ mod tests {
     #[test]
     fn project_discovery_skips_local_state() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let dir = crate::session::state_dir(root.path())?;
+        let dir = crate::workspace::state_dir(root.path())?;
         fs::write(dir.join("123.jsonl"), "secret")?;
         let stop = AtomicBool::new(false);
         for (name, args) in [
