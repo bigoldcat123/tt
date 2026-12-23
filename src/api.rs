@@ -83,12 +83,12 @@ impl Config {
         instructions: &str,
         tools: &[Value],
         stop: &AtomicBool,
-        mut delta: impl FnMut(&str),
+        mut delta: impl FnMut(Delta<'_>),
     ) -> Result<Vec<Value>> {
         self.validate()?;
         let options = json!({
             "model":self.model,"stream":true,"store":false,
-            "reasoning":{"effort":self.effort.as_str()},
+            "reasoning":{"effort":self.effort.as_str(),"summary":"auto"},
             "include":["reasoning.encrypted_content"],
             "instructions":instructions,"tools":tools
         });
@@ -146,8 +146,14 @@ impl Config {
     }
 }
 
+pub enum Delta<'a> {
+    Answer(&'a str),
+    Summary(&'a str),
+}
+
 #[derive(Default)]
 struct Stream {
+    summary_part: Option<(u64, u64)>,
     pending: Vec<u8>,
     data: String,
     other: Vec<u8>,
@@ -156,7 +162,7 @@ struct Stream {
 }
 
 impl Stream {
-    fn feed(&mut self, bytes: &[u8], delta: &mut impl FnMut(&str)) -> Result<()> {
+    fn feed(&mut self, bytes: &[u8], delta: &mut impl FnMut(Delta<'_>)) -> Result<()> {
         self.received += bytes.len();
         ensure!(self.received <= 8 * 1024 * 1024, "响应超过 8 MiB");
         for chunk in bytes.split_inclusive(|b| *b == b'\n') {
@@ -187,11 +193,27 @@ impl Stream {
         Ok(())
     }
 
-    fn event(&mut self, mut event: Value, delta: &mut impl FnMut(&str)) -> Result<()> {
+    fn event(&mut self, mut event: Value, delta: &mut impl FnMut(Delta<'_>)) -> Result<()> {
         match event["type"].as_str().unwrap_or("") {
             "response.output_text.delta" | "response.refusal.delta" => {
                 if let Some(text) = event["delta"].as_str() {
-                    delta(text);
+                    delta(Delta::Answer(text));
+                }
+            }
+            "response.reasoning_summary_text.delta" => {
+                if let Some(text) = event["delta"].as_str().filter(|s| !s.is_empty()) {
+                    let part = (
+                        event["output_index"].as_u64().unwrap_or_default(),
+                        event["summary_index"].as_u64().unwrap_or_default(),
+                    );
+                    if self
+                        .summary_part
+                        .replace(part)
+                        .is_some_and(|prev| prev != part)
+                    {
+                        delta(Delta::Summary("\n\n"));
+                    }
+                    delta(Delta::Summary(text));
                 }
             }
             "response.completed" => {
@@ -210,7 +232,7 @@ impl Stream {
         Ok(())
     }
 
-    fn finish(mut self, delta: &mut impl FnMut(&str)) -> Result<Vec<Value>> {
+    fn finish(mut self, delta: &mut impl FnMut(Delta<'_>)) -> Result<Vec<Value>> {
         self.feed(b"\n\n", delta)?;
         if let Some(items) = self.output {
             return Ok(items);
@@ -257,12 +279,18 @@ mod tests {
         let mut text = String::new();
         let data = "event: response.output_text.delta\r\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"你好\"}\r\n\r\n";
         for chunk in data.as_bytes().chunks(1) {
-            stream.feed(chunk, &mut |s| text.push_str(s))?;
+            stream.feed(chunk, &mut |d| match d {
+                Delta::Answer(s) => text.push_str(s),
+                Delta::Summary(_) => panic!(),
+            })?;
         }
         assert_eq!(text, "你好");
         let completed = b"data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\"}]}}\n\n";
         for chunk in completed.chunks(1) {
-            stream.feed(chunk, &mut |s| text.push_str(s))?;
+            stream.feed(chunk, &mut |d| match d {
+                Delta::Answer(s) => text.push_str(s),
+                Delta::Summary(_) => panic!(),
+            })?;
         }
         assert_eq!(stream.finish(&mut |_| {})?[0]["type"], "message");
         assert_eq!(text, "你好");

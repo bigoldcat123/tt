@@ -207,6 +207,7 @@ fn wrap(s: &str, width: usize, pos: usize) -> (Vec<Line>, (usize, usize)) {
 fn bubble(rows: &mut Vec<Row>, kind: &Kind, s: &str, width: usize) {
     let (label, color, body) = match kind {
         Kind::User => ("你", BLUE, PLAIN),
+        Kind::Summary => ("思考摘要", SOFT, SOFT),
         Kind::Assistant => ("tt", AQUA, PLAIN),
         Kind::Tool => ("  ·", SOFT, SOFT),
         Kind::Todo => ("任务", GREEN, GREEN),
@@ -280,6 +281,9 @@ fn transcript(app: &mut App, width: usize, height: usize) -> Vec<Row> {
         rows.push((PLAIN, Line::default()));
         rows.push((PLAIN, "  试试「看看这个项目，告诉我如何运行」".into()));
         rows.push((SOFT, "  输入 /help 查看命令与快捷键".into()));
+    }
+    if !app.summary.is_empty() {
+        bubble(&mut rows, &Kind::Summary, &app.summary, width);
     }
     if !app.partial.is_empty() {
         bubble(&mut rows, &Kind::Assistant, &app.partial, width);

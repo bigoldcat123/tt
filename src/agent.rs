@@ -1,4 +1,11 @@
-use crate::{api::Config, history::History, message::Kind, skills, text::clip, tools};
+use crate::{
+    api::{Config, Delta},
+    history::History,
+    message::Kind,
+    skills,
+    text::clip,
+    tools,
+};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
@@ -15,6 +22,7 @@ use std::{
 pub enum Event {
     /// 流式回复的增量文本，供界面实时显示。
     Text(String),
+    Summary(String),
     /// 要追加到会话中的一条完整记录，包含消息类型和正文。
     Record(Kind, String),
     /// 工具操作的预览和审批回复通道。工作线程收到 `true` 后才执行操作。
@@ -142,15 +150,41 @@ impl Agent {
         let tools = tools::schema();
         loop {
             ensure!(!self.stop.load(Ordering::Relaxed), "已取消");
+            let mut streamed_summary = String::new();
             let items =
                 config.request(&mut history.input, &instructions, &tools, &self.stop, |s| {
                     if !self.stop.load(Ordering::Relaxed) {
-                        let _ = self.tx.send(Event::Text(s.into()));
+                        let event = match s {
+                            Delta::Answer(text) => Event::Text(text.into()),
+                            Delta::Summary(text) => {
+                                streamed_summary.push_str(text);
+                                Event::Summary(text.into())
+                            }
+                        };
+                        let _ = self.tx.send(event);
                     }
                 })?;
             ensure!(!self.stop.load(Ordering::Relaxed), "已取消");
             for item in &items {
                 history.append(item)?;
+            }
+            // Prefer the completed summary, including for non-streaming gateways.
+            let summary = items
+                .iter()
+                .filter(|item| item["type"] == "reasoning")
+                .filter_map(|item| item["summary"].as_array())
+                .flatten()
+                .filter_map(|part| part["text"].as_str())
+                .filter(|text| !text.trim().is_empty())
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            let summary = if summary.is_empty() {
+                streamed_summary
+            } else {
+                summary
+            };
+            if !summary.trim().is_empty() {
+                self.record(Kind::Summary, summary)?;
             }
             let mut called = false;
             let mut replied = false;
@@ -509,7 +543,10 @@ mod tests {
             let first = exchange(&listener, calls.clone())?;
             assert_eq!(first["stream"], true);
             assert_eq!(first["store"], false);
-            assert_eq!(first["reasoning"], json!({"effort":"high"}));
+            assert_eq!(
+                first["reasoning"],
+                json!({"effort":"high","summary":"auto"})
+            );
             assert_eq!(first["include"], json!(["reasoning.encrypted_content"]));
             let tools = first["tools"].as_array().unwrap();
             assert_eq!(tools.len(), 9);

@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 pub enum Kind {
     User,
     Assistant,
+    Summary,
     Tool,
     Todo,
     Notice,
