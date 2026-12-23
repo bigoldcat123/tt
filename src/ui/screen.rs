@@ -22,6 +22,8 @@ const SOFT: Color = Color::AnsiValue(245);
 const BLUE: Color = Color::AnsiValue(111);
 const GOLD: Color = Color::AnsiValue(215);
 const GREEN: Color = Color::AnsiValue(114);
+const THINKING: Color = Color::AnsiValue(248);
+const TOOL_COLORS: [Color; 5] = [BLUE, GREEN, GOLD, Color::AnsiValue(177), AQUA];
 const PLAIN: Color = Color::Reset;
 type Row = (Color, Line);
 type Point = (usize, usize); // row, display column
@@ -31,6 +33,8 @@ struct Line {
     text: String,
     // The prompt and margins are UI decorations. Only hard breaks go on the clipboard.
     prefix: usize,
+    suffix: usize,
+    border: bool,
     continued: bool,
     highlight: Range<usize>,
 }
@@ -61,9 +65,10 @@ impl Line {
         if start == end || row < start.0 || row > end.0 {
             return 0..0;
         }
+        let limit = self.text.len() - self.suffix;
         let mut col = columns(&self.text[..self.prefix]);
         let mut first = None;
-        for (i, c) in self.text[self.prefix..].char_indices() {
+        for (i, c) in self.text[self.prefix..limit].char_indices() {
             let width = c.width().unwrap_or(0);
             if width == 0 {
                 continue;
@@ -77,17 +82,22 @@ impl Line {
                 first.get_or_insert(offset);
             }
         }
-        first.unwrap_or(self.text.len())..self.text.len()
+        first.unwrap_or(limit)..limit
     }
 }
 
 fn selected_text(rows: &[Row], anchor: Point, tip: Point) -> String {
     let (start, end) = (anchor.min(tip), anchor.max(tip));
     let mut text = String::new();
+    let mut first = true;
     for (i, (_, line)) in rows.iter().enumerate().take(end.0 + 1).skip(start.0) {
-        if i > start.0 && !line.continued {
+        if line.border {
+            continue;
+        }
+        if !first && !line.continued {
             text.push('\n');
         }
+        first = false;
         text.push_str(&line.text[line.range(i, start, end)]);
     }
     text
@@ -204,25 +214,60 @@ fn wrap(s: &str, width: usize, pos: usize) -> (Vec<Line>, (usize, usize)) {
     (lines, cursor)
 }
 
-fn bubble(rows: &mut Vec<Row>, kind: &Kind, s: &str, width: usize) {
-    let (label, color, body) = match kind {
-        Kind::User => ("你", BLUE, PLAIN),
-        Kind::Reasoning => ("思考过程", SOFT, SOFT),
-        Kind::Summary => ("思考摘要", SOFT, SOFT),
-        Kind::Assistant => ("tt", AQUA, PLAIN),
-        Kind::Tool => ("  ·", SOFT, SOFT),
-        Kind::Todo => ("任务", GREEN, GREEN),
-        Kind::Notice => ("提示", GOLD, GOLD),
+fn user_box(rows: &mut Vec<Row>, text: &str, width: usize) {
+    let inner = width - 8;
+    let rule = "─".repeat(inner + 2);
+    let border = |text: String| Line {
+        prefix: text.len(),
+        text,
+        border: true,
+        ..Line::default()
     };
-    if matches!(kind, Kind::Tool) {
-        rows.push((color, format!("{label}  {s}").into()));
-        return;
+    rows.push((GOLD, border(format!("  ╭{rule}╮"))));
+    for line in wrap(text, inner, usize::MAX).0 {
+        let spaces = inner - columns(&line.text);
+        let mut line = line.padded("  │ ");
+        let suffix = format!("{} │", " ".repeat(spaces));
+        line.suffix = suffix.len();
+        line.text.push_str(&suffix);
+        rows.push((GOLD, line));
     }
-    rows.push((color, format!("  {label}").into()));
-    for line in wrap(s, width - 5, usize::MAX).0 {
-        rows.push((body, line.padded("    ")));
+    rows.push((GOLD, border(format!("  ╰{rule}╯"))));
+}
+
+fn bubble(rows: &mut Vec<Row>, kind: &Kind, s: &str, width: usize) {
+    let color = match kind {
+        Kind::User => {
+            user_box(rows, s, width);
+            rows.push((PLAIN, Line::default()));
+            return;
+        }
+        Kind::Reasoning | Kind::Summary => THINKING,
+        Kind::Assistant => PLAIN,
+        Kind::Tool => {
+            let prefix = if s.starts_with('↳') { "  " } else { "  · " };
+            rows.push((BLUE, Line::from(s).padded(prefix)));
+            return;
+        }
+        Kind::Todo => GREEN,
+        Kind::Notice => GOLD,
+    };
+    if matches!(kind, Kind::Todo | Kind::Notice) {
+        let label = if *kind == Kind::Todo {
+            "  任务"
+        } else {
+            "  提示"
+        };
+        rows.push((color, label.into()));
+    }
+    for line in wrap(s, width - 4, usize::MAX).0 {
+        rows.push((color, line.padded("  ")));
     }
     rows.push((PLAIN, Line::default()));
+}
+
+fn tool_color(calls: usize) -> Color {
+    TOOL_COLORS[calls.saturating_sub(1) % TOOL_COLORS.len()]
 }
 
 // Keep spaces and path separators on soft wraps so selection copies the original text.
@@ -320,8 +365,15 @@ fn compact_turn(app: &App, end: &mut usize, width: usize, active: bool) -> Vec<R
         {
             status = format!("执行 {}", tool.text.lines().next().unwrap_or("").trim());
         }
+        let color = if status.starts_with("执行 ") {
+            tool_color(calls)
+        } else if status == "思考中" {
+            THINKING
+        } else {
+            AQUA
+        };
         (
-            AQUA,
+            color,
             format!("  ● {status}"),
             Some(app.started.elapsed().as_secs()),
         )
@@ -351,15 +403,14 @@ fn compact_turn(app: &App, end: &mut usize, width: usize, active: bool) -> Vec<R
         } else {
             &app.summary
         };
-        let budget = width.saturating_sub(columns(&line) + 1);
+        let budget = width.saturating_sub(columns("  ● "));
         // Prioritize the latest words over counters on narrow terminals.
         if budget < columns(&stats) + 12 {
             stats.clear();
         }
         let tail = thinking_tail(text, budget.saturating_sub(columns(&stats)));
         if !tail.is_empty() {
-            line.push(' ');
-            line.push_str(&tail);
+            line = format!("  ● {tail}");
         }
     }
     let available = width.saturating_sub(columns(&stats)).max(8);
@@ -410,6 +461,20 @@ fn transcript(app: &mut App, width: usize, height: usize) -> Vec<Row> {
     let mut chunks = Vec::new();
     let mut len = rows.len();
     let history = &app.session.history;
+    // Count forwards so a result keeps its call's color when scrolling backwards.
+    let mut calls = 0;
+    let tool_colors: Vec<_> = history
+        .iter()
+        .take(if app.compact { 0 } else { history.len() })
+        .map(|entry| {
+            match entry.kind {
+                Kind::User => calls = 0,
+                Kind::Tool if !entry.text.starts_with('↳') => calls += 1,
+                _ => {}
+            }
+            tool_color(calls)
+        })
+        .collect();
     let mut end = history.len();
     let mut active = app.compact && app.job.is_some();
     while end > 0 && len < height + scroll {
@@ -421,6 +486,11 @@ fn transcript(app: &mut App, width: usize, height: usize) -> Vec<Row> {
             end -= 1;
             let entry = &history[end];
             bubble(&mut chunk, &entry.kind, &entry.text, width);
+            if matches!(entry.kind, Kind::Tool | Kind::Todo) {
+                for (color, _) in &mut chunk {
+                    *color = tool_colors[end];
+                }
+            }
         }
         len += chunk.len();
         chunks.push(chunk);
@@ -740,22 +810,19 @@ mod tests {
         let rows = transcript(&mut app, 60, 64);
         let lines: Vec<_> = rows
             .iter()
-            .map(|(_, l)| l.text.trim())
+            .filter(|(_, line)| !line.border)
+            .map(|(_, line)| line.text[line.prefix..line.text.len() - line.suffix].trim())
             .filter(|s| !s.is_empty())
             .collect();
         assert_eq!(
             lines,
             [
-                "你",
                 "问题一",
                 "✓ 已完成 · 8s · 2 次工具调用",
-                "tt",
                 "答复一",
                 "第二行",
-                "你",
                 "问题二",
                 "✓ 已完成",
-                "tt",
                 "答复二"
             ]
         );
@@ -785,20 +852,21 @@ mod tests {
         app.reasoning.push_str("\n最新片段");
         for width in [28, 80] {
             let rows = transcript(&mut app, width, 20);
-            assert_eq!(rows.len(), 4);
-            let line = &rows[3].1.text;
+            assert_eq!(rows.len(), 5);
+            let line = &rows[4].1.text;
             assert!(line.contains("最新片段"));
             assert!(!line.contains('\n'));
             assert!(columns(line) <= width);
         }
         app.reasoning.push_str("，接下来检查测试用例");
         let rows = transcript(&mut app, 28, 20);
-        assert!(rows[3].1.text.ends_with("检查测试用例"));
-        assert!(!rows[3].1.text.contains("最新片段"));
+        assert!(rows[4].1.text.ends_with("检查测试用例"));
+        assert!(!rows[4].1.text.contains("最新片段"));
         app.summary = "摘要\n更新".into();
         let rows = transcript(&mut app, 80, 20);
-        assert!(rows[3].1.text.contains("思考中 摘要 更新"));
-        assert!(rows[3].1.text.contains("1 次工具调用"));
+        assert_eq!(rows[4].0, THINKING);
+        assert!(rows[4].1.text.starts_with("  ● 摘要 更新"));
+        assert!(rows[4].1.text.contains("1 次工具调用"));
         Ok(())
     }
 
@@ -810,21 +878,21 @@ mod tests {
         app.config = config;
         app.command("运行")?;
         app.editor.insert("草稿");
-        assert_eq!(transcript(&mut app, 28, 20).len(), 4);
+        assert_eq!(transcript(&mut app, 28, 20).len(), 5);
         app.session
             .append(Kind::Tool, format!("shell  {}\n下一行", "命令".repeat(40)))?;
         app.status = "执行 shell".into();
         let rows = transcript(&mut app, 28, 20);
-        assert_eq!(rows.len(), 4);
-        assert!(rows[3].1.text.contains("1 次调用"));
-        assert!(columns(&rows[3].1.text) <= 28);
+        assert_eq!(rows.len(), 5);
+        assert!(rows[4].1.text.contains("1 次调用"));
+        assert!(columns(&rows[4].1.text) <= 28);
         app.summary = "摘要内容".into();
         app.partial = "正在输出".into();
         app.status = "生成中".into();
         let rows = transcript(&mut app, 28, 20);
         assert_eq!(rows.len(), 7);
-        assert!(rows[3].1.text.contains("生成中"));
-        assert_eq!(rows[4].1.text.trim(), "tt");
+        assert!(rows[4].1.text.contains("生成中"));
+        assert_eq!(rows[5].0, PLAIN);
         assert_eq!(rows[5].1.text.trim(), "正在输出");
         assert!(!rows.iter().any(|(_, line)| line.text.contains("摘要内容")));
         app.partial.push_str("第二段");
@@ -842,7 +910,7 @@ mod tests {
         assert_eq!(transcript(&mut app, 28, 20), rows);
         app.session.append(Kind::Tool, "read  file".into())?;
         app.status = "执行 read".into();
-        assert_eq!(transcript(&mut app, 28, 20).len(), 4);
+        assert_eq!(transcript(&mut app, 28, 20).len(), 5);
         Ok(())
     }
 
@@ -888,15 +956,51 @@ mod tests {
     }
 
     #[test]
+    fn user_box_wraps_without_copying_borders() {
+        let text = "多行文本 abcdefghijklmnop\n\n  第二行  ";
+        for width in [28, 29, 80] {
+            let mut rows = vec![];
+            user_box(&mut rows, text, width);
+            assert!(rows.first().unwrap().1.text.starts_with("  ╭"));
+            assert!(rows.last().unwrap().1.text.ends_with('╯'));
+            assert!(rows.iter().all(|(_, l)| columns(&l.text) == width - 2));
+            assert_eq!(selected_text(&rows, (0, 0), (rows.len() - 1, width)), text);
+        }
+    }
+
+    #[test]
+    fn tools_cycle_colors_in_pairs() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut app = App::open(tmp.path().into())?;
+        app.clear_note();
+        toggle_mode(&mut app)?;
+        app.session.append(Kind::User, "检查".into())?;
+        app.session.append(Kind::Reasoning, "正在检查".into())?;
+        for _ in 0..=TOOL_COLORS.len() {
+            app.session.append(Kind::Tool, "read  file".into())?;
+            app.session.append(Kind::Tool, "↳ 返回 3 字节".into())?;
+        }
+        let rows = transcript(&mut app, 40, 60);
+        assert_eq!(rows[4], (THINKING, Line::from("正在检查").padded("  ")));
+        assert_eq!(rows.len(), 6 + 2 * (TOOL_COLORS.len() + 1));
+        for (i, pair) in rows[6..].as_chunks::<2>().0.iter().enumerate() {
+            assert_eq!(pair[0].0, TOOL_COLORS[i % TOOL_COLORS.len()]);
+            assert_eq!(pair[1].0, pair[0].0);
+        }
+        assert_eq!(transcript(&mut app, 40, 3), rows[rows.len() - 3..]);
+        Ok(())
+    }
+
+    #[test]
     fn selection_preserves_code_and_joins_soft_wraps() {
         let mut rows = vec![];
         let code = "abcdefg\n  h\n\n结尾";
-        bubble(&mut rows, &Kind::Assistant, code, 10);
+        bubble(&mut rows, &Kind::Assistant, code, 9);
         // A five-column body wraps the first line into abcde and fg.
-        assert_eq!(selected_text(&rows, (1, 4), (5, 7)), code);
-        assert_eq!(selected_text(&rows, (5, 7), (1, 4)), code);
-        assert_eq!(selected_text(&rows, (1, 6), (2, 4)), "cdef");
-        assert_eq!(selected_text(&rows, (3, 0), (3, 9)), "  h");
+        assert_eq!(selected_text(&rows, (0, 2), (4, 5)), code);
+        assert_eq!(selected_text(&rows, (4, 5), (0, 2)), code);
+        assert_eq!(selected_text(&rows, (0, 4), (1, 2)), "cdef");
+        assert_eq!(selected_text(&rows, (2, 0), (2, 8)), "  h");
     }
 
     #[test]
