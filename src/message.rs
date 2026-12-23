@@ -7,8 +7,8 @@ pub enum Kind {
     Assistant,
     Summary,
     Reasoning,
+    #[serde(alias = "todo")]
     Tool,
-    Todo,
     Notice,
 }
 

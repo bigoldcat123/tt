@@ -5,7 +5,6 @@ mod grep;
 mod list;
 mod read;
 mod shell;
-mod todo;
 mod web_fetch;
 mod write;
 
@@ -36,7 +35,6 @@ const TOOLS: &[Tool] = &[
     grep::TOOL,
     shell::TOOL,
     web_fetch::TOOL,
-    todo::TOOL,
 ];
 
 struct Call<'a> {
@@ -144,7 +142,6 @@ mod tests {
             "dir/test.txt\n"
         );
         assert_eq!(run("list", json!({"path":"."}))?, "dir/\n");
-        assert_eq!(run("todo", json!({"items":"- [ ] todo"}))?, "- [ ] todo");
         Ok(())
     }
 

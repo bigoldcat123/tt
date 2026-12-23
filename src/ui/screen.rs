@@ -249,17 +249,11 @@ fn bubble(rows: &mut Vec<Row>, kind: &Kind, s: &str, width: usize) {
             rows.push((BLUE, Line::from(s).padded(prefix)));
             return;
         }
-        Kind::Todo => GREEN,
-        Kind::Notice => GOLD,
+        Kind::Notice => {
+            rows.push((GOLD, "  提示".into()));
+            GOLD
+        }
     };
-    if matches!(kind, Kind::Todo | Kind::Notice) {
-        let label = if *kind == Kind::Todo {
-            "  任务"
-        } else {
-            "  提示"
-        };
-        rows.push((color, label.into()));
-    }
     for line in wrap(s, width - 4, usize::MAX).0 {
         rows.push((color, line.padded("  ")));
     }
@@ -486,7 +480,7 @@ fn transcript(app: &mut App, width: usize, height: usize) -> Vec<Row> {
             end -= 1;
             let entry = &history[end];
             bubble(&mut chunk, &entry.kind, &entry.text, width);
-            if matches!(entry.kind, Kind::Tool | Kind::Todo) {
+            if entry.kind == Kind::Tool {
                 for (color, _) in &mut chunk {
                     *color = tool_colors[end];
                 }
@@ -794,8 +788,8 @@ mod tests {
             (Kind::Assistant, "中间答复"),
             (Kind::Tool, "read  file"),
             (Kind::Tool, "↳ 返回 20 字节"),
-            (Kind::Tool, "todo"),
-            (Kind::Todo, "中间待办"),
+            (Kind::Tool, "list  ."),
+            (Kind::Tool, "↳ 返回 10 字节"),
             (Kind::Reasoning, "中间思考"),
         ] {
             app.session.append(kind, text.into())?;
@@ -830,7 +824,7 @@ mod tests {
         let full = transcript(&mut app, 60, 64);
         assert_eq!(
             full.iter().filter(|(_, l)| l.text.contains("中间")).count(),
-            4
+            3
         );
         toggle_mode(&mut app)?;
         assert_eq!(transcript(&mut app, 60, 64), rows);

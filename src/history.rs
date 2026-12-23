@@ -1,7 +1,7 @@
 //! 从会话记录和每轮协议日志重建模型输入。
 //!
 //! 界面需要可读的文本，模型续聊还需要工具调用 ID 等结构化信息，因此历史分两类保存。
-//! - 会话记录 `<会话ID>.jsonl` 保存界面展示的消息、待办和提示等，用户消息的
+//! - 会话记录 `<会话ID>.jsonl` 保存界面展示的消息和提示等，用户消息的
 //!   `turn` 字段指向对应的协议日志。
 //! - 协议日志 `events/<会话ID>/<turn>.jsonl` 保存该轮的用户输入、模型输出、
 //!   工具调用及其结果。重建时按会话记录中用户消息的顺序逐轮回放，不受界面缓存大小限制。
@@ -163,7 +163,9 @@ mod tests {
         fs::write(events.join("42.jsonl"), journal)?;
         let mut session = Session::resume(&dir)?;
         assert_eq!(session.title, "hello");
-        assert_eq!(session.todo, "review");
+        let legacy = session.history.back().unwrap();
+        assert_eq!(legacy.kind, Kind::Tool);
+        assert_eq!(legacy.text, "review");
         session.append(Kind::User, "next".into())?;
         let turn = session.history.back().unwrap().turn.unwrap();
         let log = fs::read_to_string(&session.path)?;

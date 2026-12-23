@@ -1,3 +1,11 @@
+//! 管理界面会话，将消息和提示等追加到会话记录 `<会话ID>.jsonl`，
+//! 并在内存中缓存最近的记录供界面展示。
+//!
+//! 收到用户消息时，`session` 先通过 `journal` 创建本轮协议日志并写入用户输入，
+//! 再将展示文本和返回的轮次编号 `turn` 写入会话记录。
+//! 续聊时，`history` 按磁盘上会话记录中的用户消息顺序，依据 `turn` 逐轮回放
+//! 协议日志，重建模型输入，因此界面缓存的大小不会限制模型可恢复的历史。
+
 use crate::{
     journal::Journal,
     message::{Entry, Kind},
@@ -17,7 +25,6 @@ pub struct Session {
     pub path: PathBuf,
     pub title: String,
     pub history: VecDeque<Entry>,
-    pub todo: String,
     bytes: usize,
     log: File,
 }
@@ -98,7 +105,6 @@ impl Session {
             path,
             title: "新对话".into(),
             history: VecDeque::new(),
-            todo: String::new(),
             bytes: 0,
             log,
         };
@@ -111,9 +117,6 @@ impl Session {
     fn push(&mut self, entry: Entry) {
         if self.history.is_empty() {
             self.title = title(&entry.text);
-        }
-        if entry.kind == Kind::Todo {
-            self.todo = entry.text.clone();
         }
         self.bytes += entry.text.len();
         self.history.push_back(entry);
@@ -237,17 +240,16 @@ mod tests {
         let b = state_dir(&root_b)?;
         let mut one = Session::new(&a)?;
         one.append(Kind::User, "你好".into())?;
-        one.append(Kind::Todo, "test".into())?;
         one.append(Kind::Tool, "secret".into())?;
         let two = Session::new(&a)?;
-        assert!(two.history.is_empty() && two.todo.is_empty());
+        assert!(two.history.is_empty());
         assert_eq!(list(&a)?.len(), 2);
         assert!(list(&b)?.is_empty());
         let path = one.path.clone();
         assert!(Session::load(path.clone()).is_err());
         drop(one);
         let restored = Session::load(path)?;
-        assert_eq!(restored.todo, "test");
+        assert_eq!(restored.history.back().unwrap().text, "secret");
         assert_eq!(
             crate::history::History::load(&restored.path, &false.into())?
                 .input
