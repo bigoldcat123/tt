@@ -2,6 +2,7 @@ mod edit;
 mod files;
 mod glob;
 mod grep;
+mod image_view;
 mod list;
 mod read;
 mod shell;
@@ -29,6 +30,7 @@ struct Tool {
 const TOOLS: &[Tool] = &[
     list::TOOL,
     read::TOOL,
+    image_view::TOOL,
     write::TOOL,
     edit::TOOL,
     glob::TOOL,

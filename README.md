@@ -124,6 +124,7 @@ TUI 只在内存中保留最近约 192 KiB、最多 300 条显示记录，工具
 **默认完全访问**。所有工具直接执行，包括写文件、运行 Shell 命令和发起网络请求。请只在信任的项目和模型服务上使用。输入 `/approval on` 后，`write`、`edit`、`shell` 和 `web_fetch` 会在执行前逐次请求确认。设置按工作目录保存在本地，从下一轮任务开始生效，切换对话和重启程序后仍然有效。
 
 - `list`、`read`、`glob`、`grep` 在工作目录内自动执行，结果会发给当前模型。不要在含有不应上传的密钥或私密文件的目录运行。搜索跳过 .tt、.git、target、node_modules，未解析 .gitignore。
+- `image_view` 通过相对路径 `path` 查看工作目录内的图片，例如 `{"path":"screenshots/home.png"}`。每次读取一张 PNG、JPEG、WebP 或静态 GIF，最大 16 MiB。即使开启确认也会自动发送给模型，Base64 Data URL 直接写入 `function_call_output`。模型和网关需支持 Responses 工具结果中的 `input_image`。
 - `write`、`edit` 写入文件，edit 要求待替换文本唯一。内置文件工具拒绝绝对路径、上级目录和符号链接。文本文件上限 2 MiB。
 - `shell` 函数接收字符串参数 `command`。tt 按顺序执行各次调用，开启确认时逐次审批。每次调用都从工作目录启动新的 `/bin/sh`，可直接使用相对路径，`cd` 只对当前命令生效。**没有操作系统沙箱**，命令拥有当前用户的文件与网络权限，可以访问目录之外的资源。
 - 每次 Shell 调用最长执行 60 秒，审批等待时间不计入。tt 通过 `function_call_output` 返回退出状态、标准输出和标准错误，超时会保留已捕获的输出。

@@ -116,18 +116,22 @@ impl Agent {
         let name = item["name"].as_str().context("缺少工具名称")?;
         let raw = item["arguments"].as_str().context("缺少工具参数")?;
         let output = match self.execute_tool(root, name, raw) {
+            Ok(url) if name == "image_view" => {
+                self.record(Kind::Tool, "↳ 已读取图片".into())?;
+                json!([{"type":"input_image","image_url":url}])
+            }
             Ok(output) => {
                 let summary = match name {
                     "read" | "list" | "glob" | "grep" => format!("返回 {} 字节", output.len()),
                     _ => clip(output.lines().next().unwrap_or("完成"), 160),
                 };
                 self.record(Kind::Tool, format!("↳ {summary}"))?;
-                output
+                Value::String(output)
             }
             Err(e) => {
                 let error = format!("错误  {e}");
                 self.record(Kind::Notice, clip(&error, 300))?;
-                error
+                Value::String(error)
             }
         };
         Ok(json!({"type":"function_call_output","call_id":call_id,"output":output}))
@@ -339,6 +343,29 @@ mod tests {
             }
         }
         server.join().unwrap()
+    }
+
+    #[test]
+    fn image_view_returns_inline_image() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        std::fs::write(tmp.path().join("pixel.png"), b"\x89PNG\r\n\x1a\n")?;
+        let (tx, _events) = mpsc::sync_channel(4);
+        let agent = Agent {
+            ask: false,
+            stop: Arc::default(),
+            tx,
+        };
+        let call = json!({"name":"image_view","call_id":"view",
+            "arguments":json!({"path":"pixel.png"}).to_string()});
+        assert_eq!(
+            agent.handle_function_call(tmp.path(), &call)?,
+            json!({
+                "type":"function_call_output","call_id":"view",
+                "output":[{"type":"input_image","image_url":"data:image/png;base64,iVBORw0KGgo="}]
+            })
+        );
+        assert!(!tmp.path().join(".tt").exists());
+        Ok(())
     }
 
     #[test]
@@ -562,7 +589,7 @@ mod tests {
             );
             assert_eq!(first["include"], json!(["reasoning.encrypted_content"]));
             let tools = first["tools"].as_array().unwrap();
-            assert_eq!(tools.len(), 8);
+            assert_eq!(tools.len(), 9);
             assert!(tools.iter().all(|t| t["type"] == "function"));
             let shell = tools.iter().find(|t| t["name"] == "shell").unwrap();
             assert!(shell["description"].as_str().unwrap().contains("/bin/sh"));

@@ -1,6 +1,6 @@
 use crate::workspace;
 use anyhow::{Context, Result, bail, ensure};
-use base64::engine::general_purpose::STANDARD;
+use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -46,6 +46,13 @@ fn load(path: &Path, limit: usize) -> Result<Vec<u8>> {
         .read_to_end(&mut bytes)?;
     ensure!(bytes.len() <= limit, "图片总大小超过 16 MiB");
     Ok(bytes)
+}
+
+pub fn data_url(path: &Path) -> Result<String> {
+    let bytes = load(path, MAX_BYTES)?;
+    let mut url = format!("data:image/{};base64,", format(&bytes)?);
+    STANDARD.encode_string(&bytes, &mut url);
+    Ok(url)
 }
 
 // Drafts are snapshots. Dropping an unsent placeholder removes its temporary file.
