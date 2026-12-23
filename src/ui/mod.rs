@@ -152,6 +152,7 @@ struct App {
     /// 当前流式回复中尚未写入会话的文本。
     partial: String,
     summary: String,
+    reasoning: String,
     /// 界面显示的提示或错误信息。
     note: String,
     /// 通过 `/skills` 打开的技能列表。
@@ -185,6 +186,7 @@ impl App {
             scroll: Some(0),
             partial: String::new(),
             summary: String::new(),
+            reasoning: String::new(),
             status: String::new(),
         })
     }
@@ -307,6 +309,7 @@ impl App {
             self.session.append_user(text, content, notice)?;
             self.partial.clear();
             self.summary.clear();
+            self.reasoning.clear();
             self.editor = Editor::default();
             if let Some(job) = &self.job {
                 job.cancel();
@@ -365,8 +368,13 @@ impl App {
                     }
                     self.partial.clear();
                     self.summary.clear();
+                    self.reasoning.clear();
                 }
                 _ if job.cancelled() => continue,
+                Event::Reasoning(s) => {
+                    self.status = "思考中".into();
+                    self.reasoning.push_str(&s);
+                }
                 Event::Summary(s) => {
                     self.status = "思考中".into();
                     self.summary.push_str(&s);
@@ -376,8 +384,9 @@ impl App {
                     self.partial.push_str(&s);
                 }
                 Event::Record(kind, text) => {
-                    if kind == Kind::Summary {
+                    if matches!(kind, Kind::Summary | Kind::Reasoning) {
                         self.summary.clear();
+                        self.reasoning.clear();
                     }
                     if kind == Kind::Assistant {
                         self.partial.clear();
@@ -548,6 +557,81 @@ mod tests {
     }
 
     #[test]
+    fn retries_without_summary_and_remembers_rejection() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut app = App::open(tmp.path().into())?;
+        let (listener, config) = mock_endpoint()?;
+        app.config = config;
+        app.command("第一轮")?;
+        let (mut stream, mut first) = receive(&listener)?;
+        let error = json!({"error":{"message":"Unsupported parameter: reasoning.summary"}});
+        write!(
+            stream,
+            "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n{error}"
+        )?;
+        drop(stream);
+        assert_eq!(
+            first["reasoning"]
+                .as_object_mut()
+                .unwrap()
+                .remove("summary"),
+            Some(json!("auto"))
+        );
+        let answer = json!([{"type":"message","content":[{"type":"output_text","text":"完成"}]}]);
+        let mut fallback = answer.clone();
+        fallback[0]["reasoning_content"] = json!("检查文件");
+        assert_eq!(exchange(&listener, fallback)?, first);
+        poll_until(&mut app, |app| app.job.is_none())?;
+        assert_eq!(app.session.history[1].kind, Kind::Reasoning);
+        assert_eq!(app.session.history[1].text, "检查文件");
+        app.command("第二轮")?;
+        let next = exchange(&listener, answer)?;
+        assert_eq!(next["reasoning"], json!({"effort":"high"}));
+        poll_until(&mut app, |app| app.job.is_none())?;
+        assert_eq!(app.session.history.len(), 5);
+        Ok(())
+    }
+
+    #[test]
+    fn streams_reasoning_without_duplicating_completed_content() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut app = App::open(tmp.path().into())?;
+        let (listener, config) = mock_endpoint()?;
+        app.config = config;
+        app.command("检查")?;
+        let (mut stream, _) = receive(&listener)?;
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+        )?;
+        for event in [
+            json!({"type":"response.reasoning_content.delta","delta":"检查"}),
+            json!({"delta":{"reasoning_content":"文件"}}),
+            json!({"type":"response.output_text.delta","delta":"完成"}),
+        ] {
+            write!(stream, "data: {event}\n\n")?;
+        }
+        poll_until(&mut app, |app| app.partial == "完成")?;
+        assert_eq!(app.reasoning, "检查文件");
+        let completed = json!({"type":"response.completed","response":{
+            "reasoning_content":"检查文件",
+            "output":[{"type":"message","content":[{"type":"output_text","text":"完成"}]}]
+        }});
+        write!(stream, "data: {completed}\n\n")?;
+        drop(stream);
+        poll_until(&mut app, |app| app.job.is_none())?;
+        assert!(app.reasoning.is_empty());
+        let path = app.session.path.clone();
+        drop(app);
+        let restored = Session::load(path)?;
+        assert_eq!(restored.history.len(), 3);
+        assert_eq!(restored.history[1].kind, Kind::Reasoning);
+        assert_eq!(restored.history[1].text, "检查文件");
+        assert_eq!(restored.history[2].text, "完成");
+        Ok(())
+    }
+
+    #[test]
     fn streams_and_restores_one_summary_before_answer() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let mut app = App::open(tmp.path().into())?;
@@ -567,7 +651,7 @@ mod tests {
         poll_until(&mut app, |app| app.summary == expected)?;
         assert_eq!(app.status, "思考中");
         let completed = json!({"type":"response.completed","response":{"output":[
-            {"type":"reasoning","encrypted_content":"opaque","summary":[
+            {"type":"reasoning","encrypted_content":"opaque","reasoning_content":"备用内容","summary":[
                 {"type":"summary_text","text":"阅读文件"},{"type":"summary_text","text":"运行测试"}
             ]},
             {"type":"message","content":[{"type":"output_text","text":"完成"}]}

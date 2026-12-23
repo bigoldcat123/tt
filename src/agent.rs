@@ -23,6 +23,7 @@ pub enum Event {
     /// 流式回复的增量文本，供界面实时显示。
     Text(String),
     Summary(String),
+    Reasoning(String),
     /// 要追加到会话中的一条完整记录，包含消息类型和正文。
     Record(Kind, String),
     /// 工具操作的预览和审批回复通道。工作线程收到 `true` 后才执行操作。
@@ -150,12 +151,24 @@ impl Agent {
         let tools = tools::schema();
         loop {
             ensure!(!self.stop.load(Ordering::Relaxed), "已取消");
+            let mut reasoning = String::new();
             let mut streamed_summary = String::new();
             let items =
                 config.request(&mut history.input, &instructions, &tools, &self.stop, |s| {
                     if !self.stop.load(Ordering::Relaxed) {
                         let event = match s {
                             Delta::Answer(text) => Event::Text(text.into()),
+                            Delta::Reasoning(text) => {
+                                if !streamed_summary.trim().is_empty() {
+                                    return;
+                                }
+                                reasoning.push_str(text);
+                                Event::Reasoning(text.into())
+                            }
+                            Delta::ReasoningDone(text) => {
+                                reasoning = text.to_owned();
+                                return;
+                            }
                             Delta::Summary(text) => {
                                 streamed_summary.push_str(text);
                                 Event::Summary(text.into())
@@ -185,6 +198,8 @@ impl Agent {
             };
             if !summary.trim().is_empty() {
                 self.record(Kind::Summary, summary)?;
+            } else if !reasoning.trim().is_empty() {
+                self.record(Kind::Reasoning, reasoning)?;
             }
             let mut called = false;
             let mut replied = false;
@@ -265,6 +280,7 @@ pub(crate) mod mock {
             key: "test".into(),
             model: "test".into(),
             effort: crate::api::Effort::High,
+            summary_unsupported: Default::default(),
         };
         Ok((listener, config))
     }

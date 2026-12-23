@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use std::io::Read;
 use std::{
     env,
+    sync::Arc,
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
@@ -40,6 +41,7 @@ pub struct Config {
     pub key: String,
     pub model: String,
     pub effort: Effort,
+    pub(crate) summary_unsupported: Arc<AtomicBool>,
 }
 
 fn endpoint(base: &str) -> String {
@@ -60,6 +62,7 @@ impl Config {
             key: env::var("OPENAI_API_KEY").unwrap_or_default(),
             model: env::var("OPENAI_MODEL").unwrap_or_else(|_| "gpt-5-mini".into()),
             effort: Effort::Medium,
+            summary_unsupported: Default::default(),
         }
     }
 
@@ -86,13 +89,58 @@ impl Config {
         mut delta: impl FnMut(Delta<'_>),
     ) -> Result<Vec<Value>> {
         self.validate()?;
-        let options = json!({
+        let mut options = json!({
             "model":self.model,"stream":true,"store":false,
-            "reasoning":{"effort":self.effort.as_str(),"summary":"auto"},
+            "reasoning":{"effort":self.effort.as_str()},
             "include":["reasoning.encrypted_content"],
             "instructions":instructions,"tools":tools
         });
-        let (length, mut payload) = input.payload(&options)?;
+        if !self.summary_unsupported.load(Ordering::Relaxed) {
+            options["reasoning"]["summary"] = json!("auto");
+        }
+        let mut emitted = false;
+        loop {
+            ensure!(!stop.load(Ordering::Relaxed), "已取消");
+            let (code, mut stream) = self.post(input, &options, stop, &mut |part| {
+                emitted = true;
+                delta(part);
+            })?;
+            if (200..300).contains(&code) {
+                return stream.finish(&mut delta);
+            }
+            stream.other.extend_from_slice(&stream.pending);
+            let message = String::from_utf8_lossy(&stream.other);
+            if code == 413 || message.contains("context_length_exceeded") {
+                bail!(
+                    "HTTP {code}  完整历史超出网关或模型限制。记录已保留，可用 /new 开始新对话。"
+                );
+            }
+            if !emitted
+                && options["reasoning"].get("summary").is_some()
+                && rejects_summary(code, &message)
+            {
+                self.summary_unsupported.store(true, Ordering::Relaxed);
+                options["reasoning"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("summary");
+                continue;
+            }
+            bail!(
+                "HTTP {code}  {}",
+                message.chars().take(420).collect::<String>()
+            );
+        }
+    }
+
+    fn post(
+        &self,
+        input: &mut Input,
+        options: &Value,
+        stop: &AtomicBool,
+        delta: &mut impl FnMut(Delta<'_>),
+    ) -> Result<(u32, Stream)> {
+        let (length, mut payload) = input.payload(options)?;
         let mut http = Easy::new();
         http.url(&self.url)?;
         http.connect_timeout(Duration::from_secs(15))?;
@@ -115,7 +163,7 @@ impl Config {
                 .read_function(|buf| payload.read(buf).map_err(|_| curl::easy::ReadError::Abort))?;
             transfer.progress_function(|_, _, _, _| !stop.load(Ordering::Relaxed))?;
             transfer.write_function(|bytes| {
-                if let Err(e) = stream.feed(bytes, &mut delta) {
+                if let Err(e) = stream.feed(bytes, delta) {
                     failure = Some(e);
                     return Ok(0);
                 }
@@ -129,26 +177,42 @@ impl Config {
         }
         result.context("请求 Responses API 失败")?;
         let code = http.response_code()?;
-        if !(200..300).contains(&code) {
-            stream.other.extend_from_slice(&stream.pending);
-            let message = String::from_utf8_lossy(&stream.other);
-            if code == 413 || message.contains("context_length_exceeded") {
-                bail!(
-                    "HTTP {code}  完整历史超出网关或模型限制。记录已保留，可用 /new 开始新对话。"
-                );
-            }
-            bail!(
-                "HTTP {code}  {}",
-                message.chars().take(420).collect::<String>()
-            );
-        }
-        stream.finish(&mut delta)
+        Ok((code, stream))
     }
+}
+
+fn rejects_summary(code: u32, body: &str) -> bool {
+    if !matches!(code, 400 | 403 | 422) {
+        return false;
+    }
+    let body = body.to_lowercase();
+    let error = serde_json::from_str::<Value>(&body).unwrap_or_default();
+    let param = error.pointer("/error/param").and_then(Value::as_str);
+    if let Some(param) = param {
+        return matches!(param, "reasoning.summary" | "summary");
+    }
+    (body.contains("summary") || body.contains("reasoning summaries"))
+        && [
+            "unsupported",
+            "not supported",
+            "does not support",
+            "unknown parameter",
+            "unknown field",
+            "unrecognized",
+            "not permitted",
+            "extra_forbidden",
+            "must be verified",
+            "不支持",
+        ]
+        .iter()
+        .any(|phrase| body.contains(phrase))
 }
 
 pub enum Delta<'a> {
     Answer(&'a str),
     Summary(&'a str),
+    Reasoning(&'a str),
+    ReasoningDone(&'a str),
 }
 
 #[derive(Default)]
@@ -194,7 +258,25 @@ impl Stream {
     }
 
     fn event(&mut self, mut event: Value, delta: &mut impl FnMut(Delta<'_>)) -> Result<()> {
-        match event["type"].as_str().unwrap_or("") {
+        let kind = event["type"].as_str().unwrap_or("");
+        let reasoning = match kind {
+            "response.reasoning_content.delta" | "response.reasoning_text.delta" => {
+                event["delta"].as_str()
+            }
+            "response.completed" => None,
+            _ => event["reasoning_content"]
+                .as_str()
+                .or_else(|| event.pointer("/delta/reasoning_content")?.as_str())
+                .or_else(|| {
+                    event
+                        .pointer("/choices/0/delta/reasoning_content")?
+                        .as_str()
+                }),
+        };
+        if let Some(text) = reasoning.filter(|text| !text.is_empty()) {
+            delta(Delta::Reasoning(text));
+        }
+        match kind {
             "response.output_text.delta" | "response.refusal.delta" => {
                 if let Some(text) = event["delta"].as_str() {
                     delta(Delta::Answer(text));
@@ -217,7 +299,24 @@ impl Stream {
                 }
             }
             "response.completed" => {
-                self.output = Some(output(&mut event["response"])?);
+                let items = output(&mut event["response"])?;
+                let content = items
+                    .iter()
+                    .filter(|item| matches!(item["type"].as_str(), Some("message" | "reasoning")))
+                    .filter_map(|item| item["reasoning_content"].as_str())
+                    .filter(|text| !text.trim().is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                if !content.is_empty() {
+                    delta(Delta::ReasoningDone(&content));
+                } else if let Some(text) = event["response"]["reasoning_content"]
+                    .as_str()
+                    .or_else(|| event["reasoning_content"].as_str())
+                    .filter(|text| !text.trim().is_empty())
+                {
+                    delta(Delta::ReasoningDone(text));
+                }
+                self.output = Some(items);
             }
             "error" | "response.failed" | "response.incomplete" => {
                 let reason = event
@@ -264,6 +363,21 @@ fn output(response: &mut Value) -> Result<Vec<Value>> {
 mod tests {
     use super::*;
     #[test]
+    fn summary_rejection_is_specific() {
+        assert!(rejects_summary(400, "Unknown parameter: reasoning.summary"));
+        assert!(rejects_summary(
+            422,
+            r#"{"error":{"param":"reasoning.summary"}}"#
+        ));
+        assert!(!rejects_summary(
+            400,
+            "Unsupported parameter: reasoning.effort"
+        ));
+        assert!(!rejects_summary(403, "Permission denied"));
+        assert!(!rejects_summary(500, "summary unsupported"));
+    }
+
+    #[test]
     fn only_responses() {
         for suffix in ["", "/", "/responses", "/chat/completions/"] {
             assert_eq!(
@@ -281,7 +395,7 @@ mod tests {
         for chunk in data.as_bytes().chunks(1) {
             stream.feed(chunk, &mut |d| match d {
                 Delta::Answer(s) => text.push_str(s),
-                Delta::Summary(_) => panic!(),
+                _ => panic!(),
             })?;
         }
         assert_eq!(text, "你好");
@@ -289,7 +403,7 @@ mod tests {
         for chunk in completed.chunks(1) {
             stream.feed(chunk, &mut |d| match d {
                 Delta::Answer(s) => text.push_str(s),
-                Delta::Summary(_) => panic!(),
+                _ => panic!(),
             })?;
         }
         assert_eq!(stream.finish(&mut |_| {})?[0]["type"], "message");

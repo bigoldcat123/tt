@@ -6,6 +6,7 @@ pub enum Kind {
     User,
     Assistant,
     Summary,
+    Reasoning,
     Tool,
     Todo,
     Notice,
