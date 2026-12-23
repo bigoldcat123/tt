@@ -1,5 +1,6 @@
 mod agent;
 mod api;
+mod app;
 mod clipboard;
 mod history;
 mod images;
@@ -9,7 +10,6 @@ mod session;
 mod skills;
 mod text;
 mod tools;
-mod ui;
 mod workspace;
 
 use anyhow::{Context, Result, ensure};
@@ -37,5 +37,5 @@ fn main() -> Result<()> {
         io::stdin().is_terminal() && io::stdout().is_terminal(),
         "请在交互式终端运行 tt"
     );
-    ui::run(root)
+    app::run(root)
 }
