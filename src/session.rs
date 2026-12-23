@@ -126,8 +126,18 @@ impl Session {
         if kind == Kind::User {
             return self.append_user(text.clone(), Value::String(text), None);
         }
+        self.append_timed(kind, text, None)
+    }
+
+    pub fn append_timed(
+        &mut self,
+        kind: Kind,
+        text: String,
+        elapsed_secs: Option<u64>,
+    ) -> Result<()> {
         self.record(Entry {
             kind,
+            elapsed_secs,
             text,
             turn: None,
         })
@@ -147,6 +157,7 @@ impl Session {
             kind: Kind::User,
             text,
             turn: Some(turn),
+            elapsed_secs: None,
         })
     }
 

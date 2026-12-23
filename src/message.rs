@@ -17,5 +17,7 @@ pub struct Entry {
     pub kind: Kind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_secs: Option<u64>,
     pub text: String,
 }

@@ -271,6 +271,69 @@ fn skill_rows(rows: &mut Vec<Row>, list: &skills::Listing, width: usize) {
     rows.push((PLAIN, Line::default()));
 }
 
+// Consume one turn backwards, leaving the user bubble for the next iteration.
+fn compact_turn(app: &App, end: &mut usize, width: usize, active: bool) -> Vec<Row> {
+    let history = &app.session.history;
+    let stop = *end;
+    while *end > 0 && history[*end - 1].kind != Kind::User {
+        *end -= 1;
+    }
+    let last = history.range(*end..stop).next_back();
+    let calls = history
+        .range(*end..stop)
+        .filter(|entry| entry.kind == Kind::Tool && !entry.text.starts_with('↳'))
+        .count();
+    let mut rows = Vec::new();
+    let mut answer = None;
+    let (color, mut line, elapsed) = if active {
+        // Record and Done can arrive in separate frames.
+        if app.partial.is_empty() {
+            answer = last.filter(|e| e.kind == Kind::Assistant);
+        }
+        let mut status = app.status.clone();
+        if status.starts_with("执行 ")
+            && let Some(tool) = last
+        {
+            status = format!("执行 {}", tool.text.lines().next().unwrap_or("").trim());
+        }
+        (
+            AQUA,
+            format!("  ● {status}"),
+            Some(app.started.elapsed().as_secs()),
+        )
+    } else if let Some(entry) = last.filter(|e| e.kind == Kind::Assistant) {
+        answer = Some(entry);
+        (SOFT, "  ✓ 已完成".to_owned(), entry.elapsed_secs)
+    } else if let Some(entry) = last.filter(|e| e.kind == Kind::Notice) {
+        // A terminal error is the only result the user has for this turn.
+        bubble(&mut rows, &entry.kind, &entry.text, width);
+        return rows;
+    } else {
+        (GOLD, "  · 未完成".to_owned(), None)
+    };
+    let mut stats = String::new();
+    if let Some(seconds) = elapsed {
+        stats.push_str(&format!(" · {seconds}s"));
+    }
+    if calls > 0 {
+        stats.push_str(&format!(" · {calls} 次工具调用"));
+        if columns(&line) + columns(&stats) > width {
+            stats = stats.replace(" 次工具调用", " 次调用");
+        }
+    }
+    let available = width.saturating_sub(columns(&stats)).max(8);
+    if columns(&line) > available {
+        line = format!("{}…", fit(&line, available - 1));
+    }
+    line.push_str(&stats);
+    line = fit(&line, width);
+    rows.push((color, line.into()));
+    if let Some(entry) = answer {
+        bubble(&mut rows, &entry.kind, &entry.text, width);
+    }
+    rows
+}
+
 fn transcript(app: &mut App, width: usize, height: usize) -> Vec<Row> {
     let mut rows = vec![];
     if app.session.history.is_empty() {
@@ -283,10 +346,12 @@ fn transcript(app: &mut App, width: usize, height: usize) -> Vec<Row> {
         rows.push((PLAIN, "  试试「看看这个项目，告诉我如何运行」".into()));
         rows.push((SOFT, "  输入 /help 查看命令与快捷键".into()));
     }
-    if !app.summary.trim().is_empty() {
-        bubble(&mut rows, &Kind::Summary, &app.summary, width);
-    } else if !app.reasoning.trim().is_empty() {
-        bubble(&mut rows, &Kind::Reasoning, &app.reasoning, width);
+    if !app.compact {
+        if !app.summary.trim().is_empty() {
+            bubble(&mut rows, &Kind::Summary, &app.summary, width);
+        } else if !app.reasoning.trim().is_empty() {
+            bubble(&mut rows, &Kind::Reasoning, &app.reasoning, width);
+        }
     }
     if !app.partial.is_empty() {
         bubble(&mut rows, &Kind::Assistant, &app.partial, width);
@@ -303,12 +368,19 @@ fn transcript(app: &mut App, width: usize, height: usize) -> Vec<Row> {
     // Only wrap the visible tail of long conversations.
     let mut chunks = Vec::new();
     let mut len = rows.len();
-    for entry in app.session.history.iter().rev() {
-        if len >= height + scroll {
-            break;
-        }
+    let history = &app.session.history;
+    let mut end = history.len();
+    let mut active = app.compact && app.job.is_some();
+    while end > 0 && len < height + scroll {
         let mut chunk = vec![];
-        bubble(&mut chunk, &entry.kind, &entry.text, width);
+        if app.compact && (active || history[end - 1].kind != Kind::User) {
+            chunk = compact_turn(app, &mut end, width, active);
+            active = false;
+        } else {
+            end -= 1;
+            let entry = &history[end];
+            bubble(&mut chunk, &entry.kind, &entry.text, width);
+        }
         len += chunk.len();
         chunks.push(chunk);
     }
@@ -501,19 +573,20 @@ impl Screen {
             let body = content_height - 1 - count;
             rows.extend(transcript(app, width, body));
             rows.resize(body, (PLAIN, Line::default()));
+            let mode = if app.compact { "压缩" } else { "完整" };
+            let mut status = format!("─ {mode} · Ctrl+O ");
             if let Some(job) = &app.job {
-                let mut status = format!("─ {} ", app.status);
-                if !job.cancelled() {
-                    let hint = "· Enter 打断并发送 ";
-                    if columns(&status) + columns(hint) <= width {
-                        status.push_str(hint);
-                    }
+                if !app.compact {
+                    status.push_str(&format!("· {} ", app.status));
                 }
-                let rule = "─".repeat(width.saturating_sub(columns(&status)));
-                rows.push((AQUA, format!("{status}{rule}").into()));
-            } else {
-                rows.push((SOFT, "─".repeat(width).into()));
+                let hint = "· Enter 打断并发送 ";
+                if !job.cancelled() && columns(&status) + columns(hint) <= width {
+                    status.push_str(hint);
+                }
             }
+            let rule = "─".repeat(width.saturating_sub(columns(&status)));
+            let color = if app.job.is_some() { AQUA } else { SOFT };
+            rows.push((color, format!("{status}{rule}").into()));
             cursor = Some(((4 + cx) as u16, (rows.len() + cy - start) as u16));
             for (i, line) in lines.into_iter().skip(start).take(count).enumerate() {
                 let prompt = if i == 0 { "  › " } else { "    " };
@@ -591,6 +664,114 @@ fn paint(out: &mut impl Write, row: usize, color: Color, line: &Line) -> io::Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn toggle_mode(app: &mut App) -> anyhow::Result<()> {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let key = KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL);
+        assert!(!app.key(key, 10)?);
+        Ok(())
+    }
+
+    #[test]
+    fn compact_groups_turns_and_keeps_the_final_answer() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut app = App::open(tmp.path().into())?;
+        app.clear_note();
+        for (kind, text) in [
+            (Kind::User, "问题一"),
+            (Kind::Summary, "中间摘要"),
+            (Kind::Assistant, "中间答复"),
+            (Kind::Tool, "read  file"),
+            (Kind::Tool, "↳ 返回 20 字节"),
+            (Kind::Tool, "todo"),
+            (Kind::Todo, "中间待办"),
+            (Kind::Reasoning, "中间思考"),
+        ] {
+            app.session.append(kind, text.into())?;
+        }
+        app.session
+            .append_timed(Kind::Assistant, "答复一\n第二行".into(), Some(8))?;
+        app.session.append(Kind::User, "问题二".into())?;
+        app.session.append(Kind::Assistant, "答复二".into())?;
+        drop(app);
+        let mut app = App::open(tmp.path().into())?;
+        app.clear_note();
+        let rows = transcript(&mut app, 60, 64);
+        let lines: Vec<_> = rows
+            .iter()
+            .map(|(_, l)| l.text.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "你",
+                "问题一",
+                "✓ 已完成 · 8s · 2 次工具调用",
+                "tt",
+                "答复一",
+                "第二行",
+                "你",
+                "问题二",
+                "✓ 已完成",
+                "tt",
+                "答复二"
+            ]
+        );
+        toggle_mode(&mut app)?;
+        let full = transcript(&mut app, 60, 64);
+        assert_eq!(
+            full.iter().filter(|(_, l)| l.text.contains("中间")).count(),
+            4
+        );
+        toggle_mode(&mut app)?;
+        assert_eq!(transcript(&mut app, 60, 64), rows);
+        Ok(())
+    }
+
+    #[test]
+    fn compact_streams_answer_below_one_progress_line() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut app = App::open(tmp.path().into())?;
+        let (_listener, config) = crate::agent::mock::mock_endpoint()?;
+        app.config = config;
+        app.command("运行")?;
+        app.editor.insert("草稿");
+        assert_eq!(transcript(&mut app, 28, 20).len(), 4);
+        app.session
+            .append(Kind::Tool, format!("shell  {}\n下一行", "命令".repeat(40)))?;
+        app.status = "执行 shell".into();
+        let rows = transcript(&mut app, 28, 20);
+        assert_eq!(rows.len(), 4);
+        assert!(rows[3].1.text.contains("1 次调用"));
+        assert!(columns(&rows[3].1.text) <= 28);
+        app.summary = "摘要内容".into();
+        app.partial = "正在输出".into();
+        app.status = "生成中".into();
+        let rows = transcript(&mut app, 28, 20);
+        assert_eq!(rows.len(), 7);
+        assert!(rows[3].1.text.contains("生成中"));
+        assert_eq!(rows[4].1.text.trim(), "tt");
+        assert_eq!(rows[5].1.text.trim(), "正在输出");
+        assert!(!rows.iter().any(|(_, line)| line.text.contains("摘要内容")));
+        app.partial.push_str("第二段");
+        let rows = transcript(&mut app, 28, 20);
+        assert_eq!(rows[5].1.text.trim(), "正在输出第二段");
+        toggle_mode(&mut app)?;
+        let full = transcript(&mut app, 28, 64);
+        assert!(full.iter().any(|(_, l)| l.text.contains("摘要内容")));
+        assert!(full.iter().any(|(_, l)| l.text.contains("正在输出")));
+        assert_eq!(app.editor.text, "草稿");
+        assert!(!app.job.as_ref().unwrap().cancelled());
+        toggle_mode(&mut app)?;
+        app.session
+            .append(Kind::Assistant, std::mem::take(&mut app.partial))?;
+        assert_eq!(transcript(&mut app, 28, 20), rows);
+        app.session.append(Kind::Tool, "read  file".into())?;
+        app.status = "执行 read".into();
+        assert_eq!(transcript(&mut app, 28, 20).len(), 4);
+        Ok(())
+    }
 
     #[test]
     fn skills_wrap_by_word_and_copy_without_decoration() {

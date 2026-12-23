@@ -18,10 +18,10 @@ use std::{
     borrow::Cow,
     path::{Path, PathBuf},
     sync::mpsc::{SyncSender, TryRecvError},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-const HELP: &str = "  /new         新建独立对话       Ctrl+N\n  /sessions    切换历史对话       Ctrl+L\n  /approval    查看工具权限，on 开启确认，off 完全访问\n  /skills      列出工作目录的 skill，可加关键词查找\n  /todo        查看本对话的待办\n  /help        显示快捷键\n  /quit        退出               Ctrl+C\n\n  Shift+Tab 切换推理强度（low → medium → high）\n  鼠标左键拖选，松开自动复制\n  Ctrl+V 粘贴截图或多张图片   退格删除图片\n  Enter 发送   Ctrl+J 换行   Ctrl+U 清空输入\n  生成时可继续输入，按 Enter 打断并发送新消息\n  滚轮或 PgUp / PgDn 滚动   Esc 取消生成或关闭面板";
+const HELP: &str = "  /new         新建独立对话       Ctrl+N\n  /sessions    切换历史对话       Ctrl+L\n  /approval    查看工具权限，on 开启确认，off 完全访问\n  /skills      列出工作目录的 skill，可加关键词查找\n  /todo        查看本对话的待办\n  /help        显示快捷键\n  /quit        退出               Ctrl+C\n\n  Ctrl+O 切换压缩 / 完整模式\n  Shift+Tab 切换推理强度（low → medium → high）\n  鼠标左键拖选，松开自动复制\n  Ctrl+V 粘贴截图或多张图片   退格删除图片\n  Enter 发送   Ctrl+J 换行   Ctrl+U 清空输入\n  生成时可继续输入，按 Enter 打断并发送新消息\n  滚轮或 PgUp / PgDn 滚动   Esc 取消生成或关闭面板";
 
 #[derive(Default)]
 struct Editor {
@@ -159,6 +159,8 @@ struct App {
     skill_list: Option<skills::Listing>,
     /// 当前任务的状态文字，如“等待响应”或“生成中”。
     status: String,
+    compact: bool,
+    started: Instant,
 }
 
 impl App {
@@ -188,6 +190,8 @@ impl App {
             summary: String::new(),
             reasoning: String::new(),
             status: String::new(),
+            compact: true,
+            started: Instant::now(),
         })
     }
 
@@ -327,6 +331,7 @@ impl App {
     }
 
     fn start_job(&mut self, ask: bool) {
+        self.started = Instant::now();
         self.status = "等待响应".into();
         self.job = Some(agent::start(
             self.config.clone(),
@@ -396,7 +401,9 @@ impl App {
                     } else {
                         "等待响应".into()
                     };
-                    self.session.append(kind, text)?;
+                    let elapsed =
+                        (kind == Kind::Assistant).then(|| self.started.elapsed().as_secs());
+                    self.session.append_timed(kind, text, elapsed)?;
                 }
                 Event::Approval(preview, respond) => {
                     self.approval = Some(Approval {
@@ -468,6 +475,10 @@ impl App {
         } else {
             match key {
                 _ if cancel => return Ok(true),
+                Key::Char('o') if ctrl => {
+                    self.compact = !self.compact;
+                    self.scroll = Some(0);
+                }
                 Key::Char('n') if ctrl => return self.command("/new"),
                 Key::Char('l') if ctrl => return self.command("/sessions"),
                 Key::BackTab | Key::Tab
@@ -500,8 +511,14 @@ pub fn run(root: PathBuf) -> Result<()> {
     let mut app = App::open(root)?;
     let mut screen = screen::Screen::enter()?;
     let mut dirty = true;
+    let mut last_second = 0;
     loop {
         dirty |= app.poll_job()?;
+        if app.compact && app.job.is_some() {
+            let second = app.started.elapsed().as_secs();
+            dirty |= second != last_second;
+            last_second = second;
+        }
         if dirty {
             screen.render(&mut app)?;
             dirty = false;
