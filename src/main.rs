@@ -24,7 +24,7 @@ fn main() -> Result<()> {
     let path = args.next().unwrap_or_else(|| ".".into());
     if path == "-h" || path == "--help" {
         println!(
-            "tt [工作目录]\n\nOPENAI_API_KEY   API 密钥\nOPENAI_BASE_URL  API 根地址，默认 https://api.openai.com/v1\nOPENAI_MODEL     默认 gpt-5-mini\n会话与附件保存在工作目录的 .tt/ 下。\n\nShift+Tab 切换推理强度  Ctrl+V 粘贴图片  Ctrl+N 新建  Ctrl+L 会话列表  /help 帮助  Ctrl+C 取消或退出"
+            "tt [工作目录]\n\nOPENAI_API_KEY   API 密钥\nOPENAI_BASE_URL  API 根地址，默认 https://api.openai.com/v1\nOPENAI_MODEL     默认 gpt-5-mini\n会话与图片保存在工作目录的 .tt/ 下。\n\nShift+Tab 切换推理强度  Ctrl+V 粘贴图片  Ctrl+N 新建  Ctrl+L 会话列表  /help 帮助  Ctrl+C 取消或退出"
         );
         return Ok(());
     }

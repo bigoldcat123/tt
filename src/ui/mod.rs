@@ -16,7 +16,7 @@ use crossterm::event::{
 use serde_json::{Value, json};
 use std::{
     borrow::Cow,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::mpsc::{SyncSender, TryRecvError},
     time::{Duration, Instant},
 };
@@ -60,17 +60,17 @@ impl Editor {
         Ok(())
     }
 
-    fn content(&self, dir: &Path) -> Result<Value> {
+    fn content(&self) -> Value {
         let mut parts = vec![];
         for (i, text) in self.text.split(MARK).enumerate() {
             if i > 0 {
-                parts.push(self.images[i - 1].save(dir)?);
+                parts.push(json!({"type":"input_image","image_url":self.images[i - 1].url}));
             }
             if !text.is_empty() {
                 parts.push(json!({"type":"input_text","text":text}));
             }
         }
-        Ok(Value::Array(parts))
+        Value::Array(parts)
     }
 
     fn remove(&mut self, start: usize, end: usize) {
@@ -132,7 +132,7 @@ struct App {
     config: Config,
     /// 项目根目录，供 Agent 执行工具和查找技能。
     root: PathBuf,
-    /// 项目下的 `.tt/` 状态目录，用于保存会话、图片附件和审批配置。
+    /// 项目下的 `.tt/` 状态目录，用于保存会话和审批配置。
     dir: PathBuf,
     /// 当前打开的会话。
     session: Session,
@@ -216,8 +216,8 @@ impl App {
                 .map(|image| image.size)
                 .sum::<usize>();
         let paste = match text {
-            Some(s) => clipboard::pasted(&self.root, &self.dir, s, remaining),
-            None => clipboard::system(&self.root, &self.dir, remaining),
+            Some(s) => clipboard::pasted(&self.root, s, remaining),
+            None => clipboard::system(&self.root, remaining),
         };
         self.clear_note();
         self.note = match paste.and_then(|paste| self.editor.paste(paste)) {
@@ -297,10 +297,7 @@ impl App {
                 let text = self.editor.text.trim().to_owned();
                 (text.clone(), Value::String(text))
             } else {
-                (
-                    self.editor.display().0.into_owned(),
-                    self.editor.content(&self.dir)?,
-                )
+                (self.editor.display().0.into_owned(), self.editor.content())
             };
             let notice = (!self.partial.is_empty()).then(|| self.interruption_note("已打断"));
             self.session.append_user(text, content, notice)?;
@@ -837,7 +834,6 @@ mod tests {
         editor.insert("左边");
         editor.paste(clipboard::pasted(
             dir,
-            dir,
             "one.png\ntwo.png".into(),
             MAX_BYTES,
         )?)?;
@@ -848,19 +844,15 @@ mod tests {
         editor.key(Key::Backspace, false);
         assert_eq!(editor.display().0, "左边[image]右边");
         editor.key(Key::Left, false);
-        editor.paste(clipboard::pasted(dir, dir, "one.png".into(), MAX_BYTES)?)?;
+        editor.paste(clipboard::pasted(dir, "one.png".into(), MAX_BYTES)?)?;
         editor.insert("中间");
         assert_eq!(editor.display().0, "左边[image]中间[image]右边");
         fs::remove_file(&first)?;
         fs::remove_file(&second)?;
         let mut s = Session::new(dir)?;
-        s.append_user(editor.display().0.into_owned(), editor.content(dir)?, None)?;
-        let hash = "431ced6916a2a21a156e38701afe55bbd7f88969fbbfc56d7fe099d47f265460";
-        let url = format!("attachment://{hash}");
+        s.append_user(editor.display().0.into_owned(), editor.content(), None)?;
         let data = format!("data:image/png;base64,{}", STANDARD.encode(&png));
-        let attachments = dir.join("attachments");
-        assert_eq!(fs::read_dir(&attachments)?.count(), 1);
-        assert_eq!(fs::read_to_string(attachments.join(hash))?, data);
+        assert!(!dir.join("attachments").exists());
 
         let turn_id = s.history[0].turn.unwrap();
         let entry: Value = serde_json::from_slice(&fs::read(&s.path)?)?;
@@ -870,7 +862,7 @@ mod tests {
         );
         let journal = crate::journal::location(&s.path, turn_id)?;
         let input: Value = serde_json::from_slice(&fs::read(journal)?)?;
-        let image = json!({"type":"input_image","image_url":url,"detail":"auto"});
+        let image = json!({"type":"input_image","image_url":data});
         assert_eq!(
             input,
             json!({"role":"user","content":[
@@ -898,8 +890,6 @@ mod tests {
             turn.input.items()?,
             json!([first[0], {"role":"user","content":"再次查看"}])
         );
-        fs::remove_file(attachments.join(hash))?;
-        assert!(crate::history::History::load(&s.path, &false.into()).is_err());
         Ok(())
     }
 
@@ -909,12 +899,12 @@ mod tests {
         let dir = tmp.path();
         fs::write(dir.join("one.png"), b"\x89PNG\r\n\x1a\n")?;
         fs::write(dir.join("bad.png"), b"not an image")?;
-        assert!(clipboard::pasted(dir, dir, "one.png bad.png".into(), MAX_BYTES).is_err());
-        assert!(clipboard::pasted(dir, dir, "one.png one.png".into(), 10).is_err());
+        assert!(clipboard::pasted(dir, "one.png bad.png".into(), MAX_BYTES).is_err());
+        assert!(clipboard::pasted(dir, "one.png one.png".into(), 10).is_err());
         assert_eq!(fs::read_dir(dir)?.count(), 2);
         let mut editor = Editor::default();
-        editor.paste(clipboard::pasted(dir, dir, "one.png".into(), MAX_BYTES)?)?;
-        assert_eq!(fs::read_dir(dir)?.count(), 3);
+        editor.paste(clipboard::pasted(dir, "one.png".into(), MAX_BYTES)?)?;
+        assert_eq!(fs::read_dir(dir)?.count(), 2);
         editor.key(Key::Home, false);
         editor.key(Key::Delete, false);
         assert_eq!(fs::read_dir(dir)?.count(), 2);

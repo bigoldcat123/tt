@@ -77,22 +77,22 @@ fn paths(root: &Path, text: &str) -> Option<Vec<PathBuf>> {
     tokens.iter().map(|s| file(root, s)).collect()
 }
 
-pub fn pasted(root: &Path, dir: &Path, text: String, remaining: usize) -> Result<Paste> {
+pub fn pasted(root: &Path, text: String, remaining: usize) -> Result<Paste> {
     let text = text.replace("\r\n", "\n").replace('\r', "\n");
     if let Some(files) = paths(root, &text) {
-        Ok(Paste::Images(Draft::from_files(dir, &files, remaining)?))
+        Ok(Paste::Images(Draft::from_files(&files, remaining)?))
     } else {
         Ok(Paste::Text(text))
     }
 }
 
 #[cfg(target_os = "macos")]
-pub fn system(root: &Path, dir: &Path, remaining: usize) -> Result<Paste> {
-    mac_paste(root, dir, remaining, include_str!("pasteboard.js"))
+pub fn system(root: &Path, remaining: usize) -> Result<Paste> {
+    mac_paste(root, remaining, include_str!("pasteboard.js"))
 }
 
 #[cfg(target_os = "macos")]
-fn mac_paste(root: &Path, dir: &Path, remaining: usize, script: &str) -> Result<Paste> {
+fn mac_paste(root: &Path, remaining: usize, script: &str) -> Result<Paste> {
     #[derive(serde::Deserialize)]
     struct Clipboard {
         files: Option<Vec<PathBuf>>,
@@ -112,16 +112,16 @@ fn mac_paste(root: &Path, dir: &Path, remaining: usize, script: &str) -> Result<
     let clipboard: Clipboard = serde_json::from_slice(&result.stdout).context("无法解析剪贴板")?;
     if let Some(text) = clipboard.text {
         ensure!(!text.is_empty(), "剪贴板中没有图片或文字");
-        return pasted(root, dir, text, remaining);
+        return pasted(root, text, remaining);
     }
     let files = clipboard.files.context("没有图片")?;
     ensure!(!files.is_empty(), "剪贴板为空");
-    Ok(Paste::Images(Draft::from_files(dir, &files, remaining)?))
+    Ok(Paste::Images(Draft::from_files(&files, remaining)?))
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn system(root: &Path, dir: &Path, remaining: usize) -> Result<Paste> {
-    use std::io::{Read, Write};
+pub fn system(root: &Path, remaining: usize) -> Result<Paste> {
+    use std::io::Read;
     use std::process::Stdio;
     let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
     let read = |target: &str, limit: usize| -> Result<Vec<u8>> {
@@ -173,19 +173,15 @@ pub fn system(root: &Path, dir: &Path, remaining: usize) -> Result<Paste> {
     .find(|t| types.lines().any(|v| v.trim() == *t))
     .context("剪贴板中没有图片或文字")?;
     if target.starts_with("image/") {
-        let mut tmp = tempfile::NamedTempFile::new()?;
-        tmp.write_all(&read(target, remaining)?)?;
-        Ok(Paste::Images(Draft::from_files(
-            dir,
-            &[tmp.path().into()],
-            remaining,
-        )?))
+        Ok(Paste::Images(vec![Draft::from_bytes(&read(
+            target, remaining,
+        )?)?]))
     } else {
         let mut text = String::from_utf8(read(target, 32768)?)?;
         if target == "x-special/gnome-copied-files" {
             text = text.lines().skip(1).collect::<Vec<_>>().join("\n");
         }
-        pasted(root, dir, text, remaining)
+        pasted(root, text, remaining)
     }
 }
 
@@ -241,7 +237,7 @@ mod tests {
         "#);
         assert!(!script.contains("generalPasteboard"));
         let tmp = tempfile::tempdir()?;
-        let Paste::Images(drafts) = mac_paste(tmp.path(), tmp.path(), 1024 * 1024, &script)? else {
+        let Paste::Images(drafts) = mac_paste(tmp.path(), 1024 * 1024, &script)? else {
             panic!()
         };
         assert_eq!(drafts.len(), 2);

@@ -6,10 +6,9 @@
 //! - 协议日志 `events/<会话ID>/<turn>.jsonl` 保存该轮的用户输入、模型输出、
 //!   工具调用及其结果。重建时按会话记录中用户消息的顺序逐轮回放，不受界面缓存大小限制。
 //!
-//! 回放时会解析用户附件，并为缺少结果的工具调用补上中断说明，避免自动重复执行。
+//! 回放时为缺少结果的工具调用补上中断说明，避免自动重复执行。
 
 use crate::{
-    images::resolve_attachments,
     journal::{self, Journal},
     message::{Entry, Kind},
 };
@@ -85,7 +84,7 @@ impl History {
             }
             let id = entry.turn.context("会话缺少轮次编号")?;
             let journal = journal::location(path, id)?;
-            replay(dir, &journal, &mut input, stop)
+            replay(&journal, &mut input, stop)
                 .with_context(|| format!("无法恢复完整历史 {}", journal.display()))?;
             current = Some(journal);
         }
@@ -100,15 +99,14 @@ impl History {
 }
 
 /// relay event
-fn replay(dir: &Path, path: &Path, input: &mut Input, stop: &AtomicBool) -> Result<()> {
+fn replay(path: &Path, input: &mut Input, stop: &AtomicBool) -> Result<()> {
     let mut pending = Vec::new();
     let mut seen_input = false;
-    journal::read(path, |mut item| {
+    journal::read(path, |item| {
         ensure!(!stop.load(Ordering::Relaxed), "已取消");
         if item["role"] == "user" {
             ensure!(!seen_input, "重复用户输入");
             seen_input = true;
-            resolve_attachments(dir, &mut item)?;
             return input.push(&item);
         }
         ensure!(seen_input, "缺少用户输入");
