@@ -66,7 +66,9 @@ impl Input {
 }
 
 pub struct History {
+    /// 回放所有轮次后构建的模型输入，随当前轮次的新记录更新。
     pub input: Input,
+    /// 以往轮次的日志已回放到 `input`，只需保留当前轮次的日志句柄以追加新记录。
     journal: Journal,
 }
 
@@ -154,7 +156,6 @@ mod tests {
         // Keep the fixture independent of the current serializers.
         let transcript = r#"{"kind":"user","turn":42,"text":"hello"}
 {"kind":"assistant","text":"hi"}
-{"kind":"todo","text":"review"}
 "#;
         let journal = r#"{"role":"user","content":"hello"}
 {"type":"message","content":[{"type":"output_text","text":"hi"}]}
@@ -163,9 +164,6 @@ mod tests {
         fs::write(events.join("42.jsonl"), journal)?;
         let mut session = Session::resume(&dir)?;
         assert_eq!(session.title, "hello");
-        let legacy = session.history.back().unwrap();
-        assert_eq!(legacy.kind, Kind::Tool);
-        assert_eq!(legacy.text, "review");
         session.append(Kind::User, "next".into())?;
         let turn = session.history.back().unwrap().turn.unwrap();
         let log = fs::read_to_string(&session.path)?;

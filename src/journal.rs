@@ -16,7 +16,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub struct Journal(File);
+pub struct Journal(
+    /// 本轮协议日志的文件句柄，用于向会话目录下的 `events/<会话ID>/<turn>.jsonl` 追加记录。
+    File,
+);
 
 pub fn location(session: &Path, turn: u64) -> Result<PathBuf> {
     let dir = session.parent().context("缺少会话目录")?.join("events");

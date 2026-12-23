@@ -22,10 +22,15 @@ use std::{
 };
 /// 一个运行的会话 负责持久化当前会话的UI层数据。
 pub struct Session {
+    /// 界面会话记录文件的路径，对应会话目录下的 `<会话ID>.jsonl`。
     pub path: PathBuf,
+    /// 会话标题，默认为“新对话”，有记录后取首条记录首行的前 60 个字符。
     pub title: String,
+    /// 供界面展示的近期记录，超出条数或文本大小限制时从队首移除旧记录。
     pub history: VecDeque<Entry>,
+    /// `history` 中所有记录的文本所占的 UTF-8 字节总数，用于控制缓存大小。
     bytes: usize,
+    /// `path` 对应的会话记录文件句柄，用于持有文件锁并追加界面记录。
     log: File,
 }
 
