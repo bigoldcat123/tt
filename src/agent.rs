@@ -11,10 +11,15 @@ use std::{
     thread,
 };
 
+/// Agent 工作线程向界面发送的任务事件。
 pub enum Event {
+    /// 流式回复的增量文本，供界面实时显示。
     Text(String),
+    /// 要追加到会话中的一条完整记录，包含消息类型和正文。
     Record(Kind, String),
+    /// 工具操作的预览和审批回复通道。工作线程收到 `true` 后才执行操作。
     Approval(String, SyncSender<bool>),
+    /// 任务的最终结果。取消或执行失败时返回 `Err`。
     Done(Result<()>),
 }
 

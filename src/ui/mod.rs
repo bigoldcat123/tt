@@ -126,23 +126,36 @@ struct Approval {
     offset: usize,
 }
 
+/// UI 主线程维护的应用状态。
 struct App {
+    /// AI 接口、模型和推理强度等配置。
     config: Config,
+    /// 项目根目录，供 Agent 执行工具和查找技能。
     root: PathBuf,
+    /// 项目下的 `.tt/` 状态目录，用于保存会话、图片附件和审批配置。
     dir: PathBuf,
+    /// 当前打开的会话。
     session: Session,
+    /// 输入框中的文本和待发送的图片。
     editor: Editor,
+    /// 打开会话选择器时的列表和选中位置。
     picker: Option<Picker>,
+    /// 等待用户确认的工具调用及其回复通道。
     approval: Option<Approval>,
+    /// 当前 Agent 任务的事件接收端和取消标志。
     job: Option<Job>,
-    // New messages are already saved. Wait for the old journal writer to stop
-    // before replaying the session with the next turn's approval setting.
+    /// 新消息已保存时，记录下一轮是否需要审批。
+    /// 等旧任务停止写入日志后再重放会话，None 表示无需重启。
     restart_with_approval: Option<bool>,
-    // None aligns a newly opened list to its first row after wrapping.
+    /// 视图距底部的行数。None 表示新打开的列表在换行排版后对齐首行。
     scroll: Option<usize>,
+    /// 当前流式回复中尚未写入会话的文本。
     partial: String,
+    /// 界面显示的提示或错误信息。
     note: String,
+    /// 通过 `/skills` 打开的技能列表。
     skill_list: Option<skills::Listing>,
+    /// 当前任务的状态文字，如“等待响应”或“生成中”。
     status: String,
 }
 
