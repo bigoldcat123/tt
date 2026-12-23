@@ -271,6 +271,30 @@ fn skill_rows(rows: &mut Vec<Row>, list: &skills::Listing, width: usize) {
     rows.push((PLAIN, Line::default()));
 }
 
+// Walk only the visible suffix, even for long streaming responses.
+fn thinking_tail(text: &str, mut width: usize) -> String {
+    let mut tail = Vec::new();
+    let mut space = false;
+    for c in text.trim_end().chars().rev() {
+        if c.is_whitespace() {
+            space = true;
+            continue;
+        }
+        let c = sanitize(c);
+        let cost = c.width().unwrap_or(0) + usize::from(space);
+        if cost > width {
+            break;
+        }
+        if space {
+            tail.push(' ');
+            space = false;
+        }
+        tail.push(c);
+        width -= cost;
+    }
+    tail.into_iter().rev().collect()
+}
+
 // Consume one turn backwards, leaving the user bubble for the next iteration.
 fn compact_turn(app: &App, end: &mut usize, width: usize, active: bool) -> Vec<Row> {
     let history = &app.session.history;
@@ -319,6 +343,23 @@ fn compact_turn(app: &App, end: &mut usize, width: usize, active: bool) -> Vec<R
         stats.push_str(&format!(" · {calls} 次工具调用"));
         if columns(&line) + columns(&stats) > width {
             stats = stats.replace(" 次工具调用", " 次调用");
+        }
+    }
+    if active && app.status == "思考中" {
+        let text = if app.summary.trim().is_empty() {
+            &app.reasoning
+        } else {
+            &app.summary
+        };
+        let budget = width.saturating_sub(columns(&line) + 1);
+        // Prioritize the latest words over counters on narrow terminals.
+        if budget < columns(&stats) + 12 {
+            stats.clear();
+        }
+        let tail = thinking_tail(text, budget.saturating_sub(columns(&stats)));
+        if !tail.is_empty() {
+            line.push(' ');
+            line.push_str(&tail);
         }
     }
     let available = width.saturating_sub(columns(&stats)).max(8);
@@ -726,6 +767,38 @@ mod tests {
         );
         toggle_mode(&mut app)?;
         assert_eq!(transcript(&mut app, 60, 64), rows);
+        Ok(())
+    }
+
+    #[test]
+    fn compact_thinking_scrolls_to_the_latest_text() -> anyhow::Result<()> {
+        assert_eq!(thinking_tail("旧字a新", 4), "a新");
+        assert_eq!(thinking_tail("第一行\r\n  第二行\t", 13), "第一行 第二行");
+        let tmp = tempfile::tempdir()?;
+        let mut app = App::open(tmp.path().into())?;
+        let (_listener, config) = crate::agent::mock::mock_endpoint()?;
+        app.config = config;
+        app.command("检查")?;
+        app.session.append(Kind::Tool, "read  file".into())?;
+        app.status = "思考中".into();
+        app.reasoning = "最早的内容".repeat(30);
+        app.reasoning.push_str("\n最新片段");
+        for width in [28, 80] {
+            let rows = transcript(&mut app, width, 20);
+            assert_eq!(rows.len(), 4);
+            let line = &rows[3].1.text;
+            assert!(line.contains("最新片段"));
+            assert!(!line.contains('\n'));
+            assert!(columns(line) <= width);
+        }
+        app.reasoning.push_str("，接下来检查测试用例");
+        let rows = transcript(&mut app, 28, 20);
+        assert!(rows[3].1.text.ends_with("检查测试用例"));
+        assert!(!rows[3].1.text.contains("最新片段"));
+        app.summary = "摘要\n更新".into();
+        let rows = transcript(&mut app, 80, 20);
+        assert!(rows[3].1.text.contains("思考中 摘要 更新"));
+        assert!(rows[3].1.text.contains("1 次工具调用"));
         Ok(())
     }
 
