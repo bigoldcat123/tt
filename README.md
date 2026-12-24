@@ -2,6 +2,17 @@
 
 用 Rust 写的轻量终端 Agent，面向 macOS 和 Linux。模型通过远程 Responses API 运行。界面用 crossterm，网络使用 libcurl，会话按工作目录保存在本地。空闲时阻塞等待终端输入，只有执行任务时才启动工作线程。
 
+## 安装已发布版本
+
+支持 macOS Apple Silicon 和 Linux x86_64（需要兼容的 glibc 和 libcurl）。私有仓库需要先用有读取权限的账号登录 GitHub CLI（`gh auth login`）。无需克隆仓库即可获取脚本。
+
+```sh
+gh api -H "Accept: application/vnd.github.raw+json" repos/bigoldcat123/tt/contents/install.sh > install-tt.sh
+sh install-tt.sh
+```
+
+已有源码时直接运行 `./install.sh`。默认安装最新正式版，指定版本可用 `./install.sh v0.1.0`。脚本校验 SHA256 并试运行后替换 `~/.local/bin/tt`，可用 `TT_INSTALL_DIR` 修改目录。若目录尚未加入 PATH，可运行 `export PATH="$HOME/.local/bin:$PATH"`。运行 `tt --help` 验证安装，再按下文配置环境变量，使用 `tt .` 启动。
+
 ## 构建和运行
 
 需要较新的 Rust 工具链。macOS 使用系统 libcurl，Linux 建议安装 pkg-config、libcurl 和 OpenSSL 开发包。可以在性能较好的机器上编译，再将二进制复制到相同系统和架构且具备兼容动态库的设备。
