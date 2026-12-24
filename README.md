@@ -140,3 +140,16 @@ cargo test --locked
 ```
 
 测试使用临时工作目录和回环 HTTP 服务，无需真实密钥。macOS 剪贴板测试使用独立的测试粘贴板。
+
+## 持续集成与发布
+
+[GitHub Actions](../../actions/workflows/ci-cd.yml) 在 Linux x86_64 和 macOS Apple Silicon 上检查格式、运行 Clippy 和测试。提交 PR 会触发检查，推送到 `master` 或手动运行还会构建 Release 二进制包，可从运行详情页的 Artifacts 下载。
+
+发布正式版时，先确认 `Cargo.toml` 和 `Cargo.lock` 中的版本已更新并提交。在通过检查的提交上打标签并推送，例如以下命令适用于 0.1.0 版。
+
+```sh
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+标签必须是与包版本一致的 `v主版本.次版本.修订号`。两个平台全部通过后，工作流会创建 GitHub Release，附上两个压缩包和 SHA256SUMS。下载到同一目录后可用 `shasum -a 256 -c SHA256SUMS` 校验两个包。
