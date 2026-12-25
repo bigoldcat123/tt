@@ -2,6 +2,8 @@
 name = "tt"
 version = "0.1.0"
 edition = "2024"
+description = "轻量的终端 AI 编程助手，支持代码阅读、文件编辑、命令执行和截图输入。"
+license = "MIT"
 
 [dependencies]
 anyhow = "1"
