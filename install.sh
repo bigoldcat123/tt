@@ -15,7 +15,8 @@ dest=${TT_INSTALL_DIR:-"$HOME/.local/bin"}
 case "$(uname -s)-$(uname -m)" in
     Darwin-arm64) target=aarch64-apple-darwin ;;
     Linux-x86_64) target=x86_64-unknown-linux-gnu ;;
-    *) fail '仅提供 macOS Apple Silicon 和 Linux x86_64 安装包。' ;;
+    Linux-aarch64|Linux-arm64) target=aarch64-unknown-linux-gnu ;;
+    *) fail '仅提供 macOS Apple Silicon 和 Linux x86_64、ARM64 安装包。' ;;
 esac
 command -v curl >/dev/null || fail '请先安装 curl。'
 tag=${1:-}
@@ -27,6 +28,9 @@ case "$tag" in
     *[!v0-9.]*) fail '版本格式应为 v0.1.0' ;;
 esac
 printf '%s\n' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' || fail '版本格式应为 v0.1.0'
+if [ "$target" = aarch64-unknown-linux-gnu ] && [ "$tag" = v0.1.0 ]; then
+    fail 'v0.1.0 未提供 Linux ARM64 安装包，请使用后续版本或从源码构建。'
+fi
 archive=tt-$target.tar.gz
 tmp=$(mktemp -d)
 stage=''

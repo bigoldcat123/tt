@@ -4,7 +4,9 @@ tt 是一款轻量的终端 AI 编程助手。你可以用自然语言让它读�
 
 ## 安装
 
-支持 macOS（Apple Silicon）和 Linux（x86_64）。在 Bash 或 Zsh 中运行以下命令即可安装或升级到[最新版本](https://github.com/bigoldcat123/tt/releases/latest)。
+支持 macOS（Apple Silicon）和 Linux（x86_64、ARM64）。Linux ARM64 从 v0.1.0 之后的版本开始提供安装包。
+
+在 Bash 或 Zsh 中运行以下命令即可安装或升级到[最新版本](https://github.com/bigoldcat123/tt/releases/latest)。
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/bigoldcat123/tt/master/install.sh)
