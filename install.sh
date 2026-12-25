@@ -10,15 +10,22 @@ case "${1:-}" in
     -h|--help) echo '用法：TT_INSTALL_DIR=~/.local/bin ./install.sh [v0.1.0]'; exit 0 ;;
 esac
 [ "$#" -le 1 ] || fail '用法：./install.sh [版本标签]'
-repo=github.com/bigoldcat123/tt
+releases=https://github.com/bigoldcat123/tt/releases
 dest=${TT_INSTALL_DIR:-"$HOME/.local/bin"}
 case "$(uname -s)-$(uname -m)" in
     Darwin-arm64) target=aarch64-apple-darwin ;;
     Linux-x86_64) target=x86_64-unknown-linux-gnu ;;
     *) fail '仅提供 macOS Apple Silicon 和 Linux x86_64 安装包。' ;;
 esac
-command -v gh >/dev/null || fail '请安装 GitHub CLI 并运行 gh auth login。'
-tag=${1:-$(gh release view --repo "$repo" --json tagName --jq .tagName)}
+command -v curl >/dev/null || fail '请先安装 curl。'
+tag=${1:-}
+if [ -z "$tag" ]; then
+    url=$(curl -fsSL --proto '=https' -o /dev/null -w '%{url_effective}' "$releases/latest")
+    tag=${url##*/}
+fi
+case "$tag" in
+    *[!v0-9.]*) fail '版本格式应为 v0.1.0' ;;
+esac
 printf '%s\n' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' || fail '版本格式应为 v0.1.0'
 archive=tt-$target.tar.gz
 tmp=$(mktemp -d)
@@ -30,7 +37,9 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 
-gh release download "$tag" --repo "$repo" --dir "$tmp" -p "$archive" -p SHA256SUMS
+for asset in SHA256SUMS "$archive"; do
+    curl -fsSL --proto '=https' --retry 3 -o "$tmp/$asset" "$releases/download/$tag/$asset"
+done
 (
     cd "$tmp"
     expected=$(awk -v file="$archive" '$2 == file {print $1}' SHA256SUMS)

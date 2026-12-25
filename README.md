@@ -4,10 +4,10 @@
 
 ## 安装已发布版本
 
-支持 macOS Apple Silicon 和 Linux x86_64（需要兼容的 glibc 和 libcurl）。私有仓库需要先用有读取权限的账号登录 GitHub CLI（`gh auth login`）。在 Bash 或 Zsh 中运行以下命令安装最新正式版。
+支持 macOS Apple Silicon 和 Linux x86_64（需要兼容的 glibc 和 libcurl）。在 Bash 或 Zsh 中运行以下命令安装最新正式版，无需 GitHub 账号或 GitHub CLI。
 
 ```bash
-bash <(curl -fsSL -H @<(gh auth token -h github.com | sed 's/^/Authorization: Bearer /') -H 'Accept: application/vnd.github.raw+json' https://api.github.com/repos/bigoldcat123/tt/contents/install.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/bigoldcat123/tt/master/install.sh)
 ```
 
 指定版本时，在命令末尾加上空格和 `v0.1.0`。已有源码时直接运行 `./install.sh`。默认安装最新正式版，指定版本可用 `./install.sh v0.1.0`。脚本校验 SHA256 并试运行后替换 `~/.local/bin/tt`，可用 `TT_INSTALL_DIR` 修改目录。若目录尚未加入 PATH，可运行 `export PATH="$HOME/.local/bin:$PATH"`。运行 `tt --help` 验证安装，再按下文配置环境变量，使用 `tt .` 启动。
