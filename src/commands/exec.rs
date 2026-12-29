@@ -1,6 +1,7 @@
 use crate::{
     app::{App, Update},
     message::Kind,
+    session::Session,
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
@@ -17,7 +18,7 @@ pub fn run(directory: PathBuf, prompt: Option<String>) -> Result<()> {
     };
     let prompt = prompt.trim();
     ensure!(!prompt.is_empty(), "提示词不能为空");
-    let mut app = App::open(directory)?;
+    let mut app = App::open(directory, Session::new)?;
     let answer = execute(&mut app, prompt)?;
     writeln!(io::stdout().lock(), "{answer}")?;
     Ok(())
@@ -61,10 +62,15 @@ mod tests {
             let tmp = tempfile::tempdir()?;
             let root = tmp.path();
             fs::write(root.join("input"), "data")?;
-            let mut app = App::open(root.into())?;
+            let mut previous = App::open(root.into(), Session::new)?;
+            previous.session.append(Kind::User, "previous".into())?;
+            workspace::set_approval(&previous.dir, ask)?;
+            let previous_path = previous.session.path.clone();
+            drop(previous);
+
+            let mut app = App::open(root.into(), Session::new)?;
             let path = app.session.path.clone();
-            app.session.append(Kind::User, "previous".into())?;
-            workspace::set_approval(&app.dir, ask)?;
+            assert_ne!(path, previous_path);
             let (listener, config) = mock_endpoint()?;
             app.config = config;
             let server = thread::spawn(move || -> Result<_> {
@@ -78,18 +84,12 @@ mod tests {
                          "arguments":r#"{"path":"output","content":"ok"}"#}
                     ]),
                 )?;
-                assert_eq!(
-                    first["input"],
-                    json!([
-                        {"role":"user","content":"previous"},
-                        {"role":"user","content":"run"}
-                    ])
-                );
+                assert_eq!(first["input"], json!([{"role":"user","content":"run"}]));
                 let answer = json!({"type":"message","content":[{"text":"done"}]});
                 let mut next = exchange(&listener, json!([answer]))?;
                 let items = next["input"].as_array_mut().unwrap();
-                assert_eq!(items[5]["output"], "data");
-                assert_eq!(items[6]["output"].as_str().unwrap().contains("拒绝"), ask);
+                assert_eq!(items[4]["output"], "data");
+                assert_eq!(items[5]["output"].as_str().unwrap().contains("拒绝"), ask);
                 items.push(answer);
                 Ok(next["input"].take())
             });
@@ -99,9 +99,8 @@ mod tests {
             assert_eq!(root.join("output").exists(), !ask);
             drop(app);
 
-            let restored = App::open(root.into())?;
-            assert_eq!(restored.session.path, path);
-            let history = &restored.session.history;
+            let restored = Session::load(path.clone())?;
+            let history = &restored.history;
             assert!(history.iter().any(|e| e.text == "working"));
             assert!(history.iter().any(|e| e.kind == Kind::Tool));
             let last = history.back().unwrap();
@@ -118,7 +117,7 @@ mod tests {
     #[test]
     fn failed_stream_archives_partial_text_and_returns_error() -> Result<()> {
         let tmp = tempfile::tempdir()?;
-        let mut app = App::open(tmp.path().into())?;
+        let mut app = App::open(tmp.path().into(), Session::new)?;
         let (listener, config) = mock_endpoint()?;
         app.config = config;
         let server = thread::spawn(move || -> Result<()> {

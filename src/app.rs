@@ -9,12 +9,12 @@ use crate::{
 use anyhow::{Context, Result, anyhow, ensure};
 use serde_json::Value;
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::mpsc::{SyncSender, TryRecvError},
     time::Instant,
 };
 
-/// 交互和无头模式共用的应用状态，负责恢复会话、提交输入、管理 Agent 任务并保存执行记录。
+/// 交互和无头模式共用的应用状态，负责管理会话、提交输入、管理 Agent 任务并保存执行记录。
 pub struct App {
     /// 当前会话使用的模型和 API 配置。
     pub config: Config,
@@ -53,11 +53,12 @@ pub enum Update<'a> {
 }
 
 impl App {
-    pub fn open(directory: PathBuf) -> Result<Self> {
+    /// 初始化工作目录，调用方通过 `Session::new` 或 `Session::resume` 选择会话。
+    pub fn open(directory: PathBuf, open_session: fn(&Path) -> Result<Session>) -> Result<Self> {
         let root = directory.canonicalize().context("无法打开工作目录")?;
         ensure!(root.is_dir(), "工作路径必须是目录");
         let dir = workspace::state_dir(&root)?;
-        let session = Session::resume(&dir)?;
+        let session = open_session(&dir)?;
         Ok(Self {
             root,
             dir,

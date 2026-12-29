@@ -40,7 +40,7 @@ struct Tui {
 
 impl Tui {
     fn open(root: PathBuf) -> Result<Self> {
-        let app = App::open(root)?;
+        let app = App::open(root, Session::resume)?;
         let note = app
             .config
             .validate()
