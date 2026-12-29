@@ -136,6 +136,17 @@ fn columns(text: &str) -> usize {
     text.chars().map(|c| sanitize(c).width().unwrap_or(0)).sum()
 }
 
+fn format_tokens(total: u64) -> String {
+    let (step, unit) = match total {
+        0..=1_000 => return total.to_string(),
+        // 四舍五入后达到 1000.0K 时直接显示 1.0M。
+        1_001..=999_949 => (100, "K"),
+        _ => (100_000, "M"),
+    };
+    let tenths = total / step + u64::from(total % step >= step / 2);
+    format!("{}.{}{unit}", tenths / 10, tenths % 10)
+}
+
 fn footer(
     model: &str,
     effort: Effort,
@@ -152,7 +163,7 @@ fn footer(
             usage.cached as f64 * 100.0 / usage.tracked_input as f64
         )
     };
-    let stats = format!("{} tokens · 缓存 {rate}", usage.total);
+    let stats = format!("{} tok/{rate}", format_tokens(usage.total));
     let remaining = width.saturating_sub(columns(&stats) + 3);
     if remaining >= 28 {
         return format!(
@@ -160,16 +171,6 @@ fn footer(
             session_info(model, effort, title, path, remaining)
         );
     }
-    let stats = if columns(&stats) <= width {
-        stats
-    } else {
-        let compact = format!("{}t 缓存 {rate}", usage.total);
-        if columns(&compact) > width {
-            format!("{:.2e}t 缓存 {rate}", usage.total as f64)
-        } else {
-            compact
-        }
-    };
     let space = width.saturating_sub(columns(&stats));
     let left = fit(model, space.saturating_sub(2));
     format!("{left}{}{stats}", " ".repeat(space - columns(&left)))
@@ -1064,6 +1065,22 @@ mod tests {
     }
 
     #[test]
+    fn token_units_round_to_one_decimal() {
+        for (total, expected) in [
+            (999, "999"),
+            (1_000, "1000"),
+            (1_001, "1.0K"),
+            (1_250, "1.3K"),
+            (999_949, "999.9K"),
+            (999_950, "1.0M"),
+            (1_000_000, "1.0M"),
+            (2_370_000, "2.4M"),
+        ] {
+            assert_eq!(format_tokens(total), expected);
+        }
+    }
+
+    #[test]
     fn footer_shows_session_usage_at_all_widths() {
         let usage = Usage {
             total: 2427,
@@ -1080,12 +1097,9 @@ mod tests {
                 width,
             );
             assert_eq!(columns(&line), width);
-            assert!(line.ends_with("2427 tokens · 缓存 98.1%"));
+            assert!(line.ends_with("2.4K tok/98.1%"));
         }
-        assert!(
-            footer("m", Effort::Low, "新对话", "/", Usage::default(), 80)
-                .ends_with("0 tokens · 缓存 —")
-        );
+        assert!(footer("m", Effort::Low, "新对话", "/", Usage::default(), 80).ends_with("0 tok/—"));
     }
 
     #[test]
