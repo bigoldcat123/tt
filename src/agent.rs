@@ -122,7 +122,7 @@ impl Agent {
             }
             Ok(output) => {
                 let summary = match name {
-                    "read" | "list" | "glob" | "grep" => format!("返回 {} 字节", output.len()),
+                    "read" | "glob" | "grep" => format!("返回 {} 字节", output.len()),
                     _ => clip(output.lines().next().unwrap_or("完成"), 160),
                 };
                 self.record(Kind::Tool, format!("↳ {summary}"))?;
@@ -589,7 +589,7 @@ mod tests {
             );
             assert_eq!(first["include"], json!(["reasoning.encrypted_content"]));
             let tools = first["tools"].as_array().unwrap();
-            assert_eq!(tools.len(), 9);
+            assert_eq!(tools.len(), 8);
             assert!(tools.iter().all(|t| t["type"] == "function"));
             let shell = tools.iter().find(|t| t["name"] == "shell").unwrap();
             assert!(shell["description"].as_str().unwrap().contains("/bin/sh"));

@@ -3,7 +3,6 @@ mod files;
 mod glob;
 mod grep;
 mod image_view;
-mod list;
 mod read;
 mod shell;
 mod web_fetch;
@@ -28,7 +27,6 @@ struct Tool {
 }
 
 const TOOLS: &[Tool] = &[
-    list::TOOL,
     read::TOOL,
     image_view::TOOL,
     write::TOOL,
@@ -116,7 +114,6 @@ mod tests {
         fs::write(dir.join("123.jsonl"), "secret")?;
         let stop = AtomicBool::new(false);
         for (name, args) in [
-            ("list", json!({"path":"."})),
             ("glob", json!({"pattern":"**/*.jsonl"})),
             ("grep", json!({"pattern":"secret"})),
         ] {
@@ -143,7 +140,6 @@ mod tests {
             run("glob", json!({"pattern":"**/*.txt"}))?,
             "dir/test.txt\n"
         );
-        assert_eq!(run("list", json!({"path":"."}))?, "dir/\n");
         Ok(())
     }
 

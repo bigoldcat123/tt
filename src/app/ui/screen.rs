@@ -788,7 +788,7 @@ mod tests {
             (Kind::Assistant, "中间答复"),
             (Kind::Tool, "read  file"),
             (Kind::Tool, "↳ 返回 20 字节"),
-            (Kind::Tool, "list  ."),
+            (Kind::Tool, "glob  *"),
             (Kind::Tool, "↳ 返回 10 字节"),
             (Kind::Reasoning, "中间思考"),
         ] {
