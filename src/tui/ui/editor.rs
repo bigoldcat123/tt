@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use std::{borrow::Cow, path::Path};
 
 #[derive(Default)]
-pub(in crate::app) struct Editor {
+pub(in crate::tui) struct Editor {
     pub(super) text: String,
     pos: usize,
     images: Vec<Draft>,
@@ -29,7 +29,7 @@ impl Editor {
         self.paste(paste)
     }
 
-    pub(in crate::app) fn message(&self) -> (String, Value) {
+    pub(in crate::tui) fn message(&self) -> (String, Value) {
         if self.has_images() {
             (self.display().0.into_owned(), self.content())
         } else {

@@ -5,7 +5,7 @@ use anyhow::Result;
 use crossterm::event::KeyCode as Key;
 use std::path::{Path, PathBuf};
 
-pub(in crate::app) struct Picker {
+pub(in crate::tui) struct Picker {
     pub(super) items: Vec<(PathBuf, String)>,
     pub(super) index: usize,
 }

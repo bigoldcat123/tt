@@ -22,9 +22,13 @@ bash <(curl -fsSL https://raw.githubusercontent.com/bigoldcat123/tt/master/insta
 printf 'API Key > '
 read -rs OPENAI_API_KEY
 echo
-OPENAI_API_KEY="$OPENAI_API_KEY" tt .
+OPENAI_API_KEY="$OPENAI_API_KEY" tt
 unset OPENAI_API_KEY
 ```
+
+`tt` 和 `tt chat` 都会启动交互模式。用 `tt -C ./project` 指定工作目录。
+
+`tt exec [提示词]` 预留给一次性无头执行，计划只输出最终结果。当前为空实现，直接退出，不调用模型。
 
 默认使用 `gpt-5-mini`。可通过 `OPENAI_MODEL` 切换模型，或通过 `OPENAI_BASE_URL` 指定兼容 Responses API 的服务地址。
 
