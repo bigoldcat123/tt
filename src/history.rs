@@ -92,6 +92,7 @@ impl History {
         Ok(Self { input, journal })
     }
 
+    /// 把模型新的返回写到 下次一的输入，以及同步到journal中。
     pub fn append(&mut self, item: &Value) -> Result<()> {
         self.journal.append(item)?;
         self.input.push(item)

@@ -1,5 +1,13 @@
 use serde::{Deserialize, Serialize};
 
+#[derive(Clone, Copy, Default, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Usage {
+    pub total: u64,
+    /// 仅累计提供缓存明细的请求，避免把未知命中率当作零。
+    pub tracked_input: u64,
+    pub cached: u64,
+}
+
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
@@ -9,6 +17,7 @@ pub enum Kind {
     Reasoning,
     Tool,
     Notice,
+    Usage(Usage),
 }
 
 /// 界面会话中的一条记录，对应会话文件 `<会话ID>.jsonl` 中的一行。

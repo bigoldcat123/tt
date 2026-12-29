@@ -8,7 +8,7 @@
 
 use crate::{
     journal::Journal,
-    message::{Entry, Kind},
+    message::{Entry, Kind, Usage},
 };
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -26,6 +26,8 @@ pub struct Session {
     pub path: PathBuf,
     /// 会话标题，默认为“新对话”，有记录后取首条记录首行的前 60 个字符。
     pub title: String,
+    /// token的使用程度
+    pub usage: Usage,
     /// 供界面展示的近期记录，超出条数或文本大小限制时从队首移除旧记录。
     pub history: VecDeque<Entry>,
     /// `history` 中所有记录的文本所占的 UTF-8 字节总数，用于控制缓存大小。
@@ -110,6 +112,7 @@ impl Session {
             path,
             title: "新对话".into(),
             history: VecDeque::new(),
+            usage: Usage::default(),
             bytes: 0,
             log,
         };
@@ -120,6 +123,12 @@ impl Session {
     }
 
     fn push(&mut self, entry: Entry) {
+        if let Kind::Usage(usage) = entry.kind {
+            self.usage.total = self.usage.total.saturating_add(usage.total);
+            self.usage.tracked_input = self.usage.tracked_input.saturating_add(usage.tracked_input);
+            self.usage.cached = self.usage.cached.saturating_add(usage.cached);
+            return;
+        }
         if self.history.is_empty() {
             self.title = title(&entry.text);
         }
@@ -183,6 +192,33 @@ mod tests {
     use super::*;
     use crate::workspace::state_dir;
     use serde_json::json;
+
+    #[test]
+    fn accumulates_usage_without_adding_chat_messages() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut session = Session::new(tmp.path())?;
+        session.append(Kind::User, "test".into())?;
+        for (total, tracked_input, cached) in [(110, 100, 0), (920, 900, 800), (47, 0, 0)] {
+            session.append(
+                Kind::Usage(Usage {
+                    total,
+                    tracked_input,
+                    cached,
+                }),
+                String::new(),
+            )?;
+        }
+        assert_eq!(
+            session.usage,
+            Usage {
+                total: 1077,
+                tracked_input: 1000,
+                cached: 800
+            }
+        );
+        assert_eq!(session.history.len(), 1);
+        Ok(())
+    }
 
     #[test]
     fn state_follows_workspace_and_rejects_symlinks() -> Result<()> {

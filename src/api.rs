@@ -1,4 +1,4 @@
-use crate::history::Input;
+use crate::{history::Input, message::Usage};
 use anyhow::{Context, Result, bail, ensure};
 use curl::easy::{Easy, List};
 use serde_json::{Value, json};
@@ -208,7 +208,25 @@ fn rejects_summary(code: u32, body: &str) -> bool {
         .any(|phrase| body.contains(phrase))
 }
 
+fn response_usage(value: &Value) -> Option<Usage> {
+    let input = value["input_tokens"].as_u64();
+    let total = value["total_tokens"]
+        .as_u64()
+        .or_else(|| input?.checked_add(value["output_tokens"].as_u64()?))?;
+    let cached = value["input_tokens_details"]["cached_tokens"].as_u64();
+    let (tracked_input, cached) = input
+        .zip(cached)
+        .filter(|(i, c)| c <= i)
+        .unwrap_or_default();
+    Some(Usage {
+        total,
+        tracked_input,
+        cached,
+    })
+}
+
 pub enum Delta<'a> {
+    Usage(Usage),
     Answer(&'a str),
     Summary(&'a str),
     Reasoning(&'a str),
@@ -259,6 +277,14 @@ impl Stream {
 
     fn event(&mut self, mut event: Value, delta: &mut impl FnMut(Delta<'_>)) -> Result<()> {
         let kind = event["type"].as_str().unwrap_or("");
+        if matches!(
+            kind,
+            "response.completed" | "response.incomplete" | "response.failed"
+        ) && self.output.is_none()
+            && let Some(usage) = response_usage(&event["response"]["usage"])
+        {
+            delta(Delta::Usage(usage));
+        }
         let reasoning = match kind {
             "response.reasoning_content.delta" | "response.reasoning_text.delta" => {
                 event["delta"].as_str()
@@ -385,6 +411,30 @@ mod tests {
                 "https://example.test/v1/responses"
             );
         }
+    }
+
+    #[test]
+    fn json_usage_without_cache_details() -> Result<()> {
+        let mut stream = Stream::default();
+        let mut usages = vec![];
+        let mut collect = |delta: Delta<'_>| {
+            if let Delta::Usage(usage) = delta {
+                usages.push(usage);
+            }
+        };
+        stream.feed(
+            br#"{"output":[{"type":"message"}],"usage":{"input_tokens":35,"output_tokens":12}}"#,
+            &mut collect,
+        )?;
+        stream.finish(&mut collect)?;
+        assert_eq!(
+            usages,
+            [Usage {
+                total: 47,
+                ..Usage::default()
+            }]
+        );
+        Ok(())
     }
 
     #[test]

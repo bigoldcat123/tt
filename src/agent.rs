@@ -1,7 +1,7 @@
 use crate::{
     api::{Config, Delta},
     history::History,
-    message::Kind,
+    message::{Kind, Usage},
     skills,
     text::clip,
     tools,
@@ -20,6 +20,7 @@ use std::{
 
 /// Agent 工作线程向界面发送的任务事件。
 pub enum Event {
+    Usage(Usage),
     /// 流式回复的增量文本，供界面实时显示。
     Text(String),
     Summary(String),
@@ -167,8 +168,9 @@ impl Agent {
             let mut streamed_summary = String::new();
             let items =
                 config.request(&mut history.input, &instructions, &tools, &self.stop, |s| {
-                    if !self.stop.load(Ordering::Relaxed) {
+                    if matches!(s, Delta::Usage(_)) || !self.stop.load(Ordering::Relaxed) {
                         let event = match s {
+                            Delta::Usage(usage) => Event::Usage(usage),
                             Delta::Answer(text) => Event::Text(text.into()),
                             Delta::Reasoning(text) => {
                                 if !streamed_summary.trim().is_empty() {

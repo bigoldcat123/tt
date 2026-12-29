@@ -148,6 +148,10 @@ impl App {
 
             return Ok(Some(match event {
                 Event::Done(result) => self.finish(result)?,
+                Event::Usage(usage) => {
+                    self.session.append(Kind::Usage(usage), String::new())?;
+                    continue;
+                }
                 _ if job.cancelled() => continue,
                 Event::Text(s) => {
                     self.partial.push_str(&s);

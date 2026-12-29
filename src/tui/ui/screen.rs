@@ -1,5 +1,9 @@
 use super::Tui;
-use crate::{api::Effort, message::Kind, skills};
+use crate::{
+    api::Effort,
+    message::{Kind, Usage},
+    skills,
+};
 use crossterm::{
     cursor::{Hide, MoveTo, Show},
     event::{DisableBracketedPaste, EnableBracketedPaste, MouseButton, MouseEvent, MouseEventKind},
@@ -132,7 +136,46 @@ fn columns(text: &str) -> usize {
     text.chars().map(|c| sanitize(c).width().unwrap_or(0)).sum()
 }
 
-fn footer(model: &str, effort: Effort, title: &str, path: &str, width: usize) -> String {
+fn footer(
+    model: &str,
+    effort: Effort,
+    title: &str,
+    path: &str,
+    usage: Usage,
+    width: usize,
+) -> String {
+    let rate = if usage.tracked_input == 0 {
+        "—".to_owned()
+    } else {
+        format!(
+            "{:.1}%",
+            usage.cached as f64 * 100.0 / usage.tracked_input as f64
+        )
+    };
+    let stats = format!("{} tokens · 缓存 {rate}", usage.total);
+    let remaining = width.saturating_sub(columns(&stats) + 3);
+    if remaining >= 28 {
+        return format!(
+            "{} · {stats}",
+            session_info(model, effort, title, path, remaining)
+        );
+    }
+    let stats = if columns(&stats) <= width {
+        stats
+    } else {
+        let compact = format!("{}t 缓存 {rate}", usage.total);
+        if columns(&compact) > width {
+            format!("{:.2e}t 缓存 {rate}", usage.total as f64)
+        } else {
+            compact
+        }
+    };
+    let space = width.saturating_sub(columns(&stats));
+    let left = fit(model, space.saturating_sub(2));
+    format!("{left}{}{stats}", " ".repeat(space - columns(&left)))
+}
+
+fn session_info(model: &str, effort: Effort, title: &str, path: &str, width: usize) -> String {
     // Keep the effort visible even when the model, title and path need shortening.
     let icon = match effort {
         Effort::Low => " 🌛",
@@ -250,6 +293,7 @@ fn bubble(rows: &mut Vec<Row>, kind: &Kind, s: &str, width: usize) {
             rows.push((BLUE, Line::from(s).padded(prefix)));
             return;
         }
+        Kind::Usage(_) => return,
         Kind::Notice => {
             rows.push((GOLD, "  提示".into()));
             GOLD
@@ -713,6 +757,7 @@ impl Screen {
                     .as_deref()
                     .unwrap_or(&app.core.session.title),
                 &app.core.root.to_string_lossy(),
+                app.core.session.usage,
                 width,
             )
             .into(),
@@ -1019,14 +1064,39 @@ mod tests {
     }
 
     #[test]
+    fn footer_shows_session_usage_at_all_widths() {
+        let usage = Usage {
+            total: 2427,
+            tracked_input: 2415,
+            cached: 2368,
+        };
+        for width in 28..120 {
+            let line = footer(
+                "deepseek-v4.1-flash-1214",
+                Effort::Medium,
+                "测试",
+                "/开发/项目",
+                usage,
+                width,
+            );
+            assert_eq!(columns(&line), width);
+            assert!(line.ends_with("2427 tokens · 缓存 98.1%"));
+        }
+        assert!(
+            footer("m", Effort::Low, "新对话", "/", Usage::default(), 80)
+                .ends_with("0 tokens · 缓存 —")
+        );
+    }
+
+    #[test]
     fn footer_aligns_mixed_width_fields() {
         let path = "/Users/example/开发/项目";
-        let line = footer("gpt-5.6", Effort::High, "对话标题", path, 80);
+        let line = session_info("gpt-5.6", Effort::High, "对话标题", path, 80);
         assert!(line.starts_with("  gpt-5.6 · high 🌞 · 对话标题  "));
         assert!(line.ends_with(path));
         assert_eq!(columns(&line), 80);
         for width in 28..80 {
-            let line = footer(
+            let line = session_info(
                 "model-with-a-long-name",
                 Effort::Medium,
                 "很长的对话标题",

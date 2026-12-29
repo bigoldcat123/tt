@@ -276,6 +276,7 @@ mod tests {
         poll_until(&mut app, |app| app.core.partial == "完成")?;
         assert_eq!(app.reasoning, "检查文件");
         let completed = json!({"type":"response.completed","response":{
+            "usage":{"input_tokens":2415,"total_tokens":2427,"input_tokens_details":{"cached_tokens":2368}},
             "reasoning_content":"检查文件",
             "output":[{"type":"message","content":[{"type":"output_text","text":"完成"}]}]
         }});
@@ -286,6 +287,9 @@ mod tests {
         let path = app.core.session.path.clone();
         drop(app);
         let restored = Session::load(path)?;
+        assert_eq!(restored.usage.total, 2427);
+        assert_eq!(restored.usage.tracked_input, 2415);
+        assert_eq!(restored.usage.cached, 2368);
         assert_eq!(restored.history.len(), 3);
         assert_eq!(restored.history[1].kind, Kind::Reasoning);
         assert_eq!(restored.history[1].text, "检查文件");
