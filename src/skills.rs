@@ -1,7 +1,4 @@
-use crate::{
-    text::clip,
-    workspace::{checked, open_text},
-};
+use crate::{text::clip, workspace::open_text};
 use anyhow::Result;
 use serde::Serialize;
 use std::{
@@ -64,14 +61,10 @@ fn field(header: &str, key: &str) -> Option<String> {
 }
 
 fn discover(root: &Path) -> impl Iterator<Item = Skill> {
-    checked(root, DIR, false)
-        .ok()
+    WalkDir::new(root.join(DIR))
+        .follow_root_links(false)
+        .sort_by_file_name()
         .into_iter()
-        .flat_map(|dir| {
-            WalkDir::new(dir)
-                .follow_root_links(false)
-                .sort_by_file_name()
-        })
         .filter_map(|entry| entry.ok())
         .filter(|entry| entry.file_type().is_file() && entry.file_name() == "SKILL.md")
         .filter_map(move |entry| {

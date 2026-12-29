@@ -1,9 +1,9 @@
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Write},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
 };
 
 pub fn state_dir(root: &Path) -> Result<PathBuf> {
@@ -56,26 +56,8 @@ pub fn set_approval(dir: &Path, enabled: bool) -> Result<()> {
 
 pub const MAX_FILE: u64 = 2 * 1024 * 1024;
 
-pub fn checked(root: &Path, name: &str, create: bool) -> Result<PathBuf> {
-    ensure!(!name.is_empty(), "路径不能为空");
-    let mut p = root.to_owned();
-    for component in Path::new(name).components() {
-        match component {
-            Component::CurDir => continue,
-            Component::Normal(part) => p.push(part),
-            _ => bail!("仅允许工作目录内的相对路径"),
-        }
-        match p.symlink_metadata() {
-            Ok(meta) => ensure!(!meta.is_symlink(), "不允许经过符号链接"),
-            Err(e) if e.kind() == io::ErrorKind::NotFound && create => {}
-            Err(e) => return Err(e.into()),
-        }
-    }
-    Ok(p)
-}
-
 pub fn open_text(p: &Path) -> Result<File> {
-    let meta = p.symlink_metadata()?;
+    let meta = p.metadata()?;
     ensure!(
         meta.is_file() && meta.len() <= MAX_FILE,
         "只支持 2 MiB 以内的普通文件"

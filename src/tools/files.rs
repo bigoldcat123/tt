@@ -23,6 +23,14 @@ pub(super) fn load(p: &Path) -> Result<String> {
 
 pub(super) fn save(p: &Path, content: &str) -> Result<String> {
     ensure!(content.len() as u64 <= MAX_FILE, "文件过大");
+    // Replace the target atomically without overwriting the symlink itself.
+    let target;
+    let p = if p.is_symlink() {
+        target = p.canonicalize()?;
+        &target
+    } else {
+        p
+    };
     let parent = p.parent().context("无效路径")?;
     fs::create_dir_all(parent)?;
     let mut tmp = tempfile::NamedTempFile::new_in(parent)?;

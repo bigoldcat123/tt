@@ -1,5 +1,4 @@
 use super::{Call, PATH_FIELD, Tool, files};
-use crate::workspace::checked;
 use anyhow::{Result, ensure};
 
 pub(super) const TOOL: Tool = Tool {
@@ -15,7 +14,7 @@ pub(super) const TOOL: Tool = Tool {
 };
 
 fn run(call: &Call<'_>) -> Result<String> {
-    let path = checked(call.root, call.field("path")?, false)?;
+    let path = call.path()?;
     let old = call.field("old")?;
     let text = files::load(&path)?;
     ensure!(

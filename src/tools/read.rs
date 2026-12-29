@@ -1,5 +1,5 @@
 use super::{Call, LIMIT, PATH_FIELD, Tool, files};
-use crate::{text::clip, workspace::checked};
+use crate::text::clip;
 use anyhow::Result;
 
 pub(super) const TOOL: Tool = Tool {
@@ -14,7 +14,7 @@ pub(super) const TOOL: Tool = Tool {
 };
 
 fn run(call: &Call<'_>) -> Result<String> {
-    let text = files::load(&checked(call.root, call.field("path")?, false)?)?;
+    let text = files::load(&call.path()?)?;
     let line = call.args["line"]
         .as_str()
         .unwrap_or("1")

@@ -11,12 +11,15 @@ mod write;
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
 
 const LIMIT: usize = 16 * 1024;
-const PATH_FIELD: (&str, &str) = ("path", "Workspace-relative path");
+const PATH_FIELD: (&str, &str) = (
+    "path",
+    "Absolute path or path relative to the workspace root",
+);
 
 struct Tool {
     name: &'static str,
@@ -44,6 +47,10 @@ struct Call<'a> {
 }
 
 impl Call<'_> {
+    fn path(&self) -> Result<PathBuf> {
+        Ok(self.root.join(self.field("path")?))
+    }
+
     fn field(&self, key: &str) -> Result<&str> {
         self.args[key]
             .as_str()
@@ -144,29 +151,35 @@ mod tests {
     }
 
     #[test]
-    fn reject_escapes_and_unapproved_actions() -> Result<()> {
+    fn file_tools_accept_external_paths_and_follow_links() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let root = tmp.path().join("project");
         fs::create_dir(&root)?;
-        symlink(tmp.path(), root.join("outside"))?;
         let stop = AtomicBool::new(false);
-        for path in ["../x", "outside/x", "/tmp/x"] {
-            assert!(
-                execute(
-                    &root,
-                    "write",
-                    &json!({"path":path,"content":"no"}),
-                    &stop,
-                    None
-                )
-                .is_err()
-            );
-        }
+        let run = |name: &str, args: Value| execute(&root, name, &args, &stop, None);
+        let file = tmp.path().join("text");
+        run("write", json!({"path":file,"content":"first"}))?;
+        symlink("../text", root.join("link"))?;
+        assert_eq!(run("read", json!({"path":"link","line":"1"}))?, "first");
+        run("write", json!({"path":"link","content":"second"}))?;
+        run("edit", json!({"path":"link","old":"second","new":"third"}))?;
+        assert!(root.join("link").is_symlink());
+        assert_eq!(run("read", json!({"path":"../text","line":"1"}))?, "third");
+        fs::write(tmp.path().join("image.png"), b"\x89PNG\r\n\x1a\n")?;
+        assert!(run("image_view", json!({"path":"../image.png"}))?.starts_with("data:image/png;"));
+        Ok(())
+    }
+
+    #[test]
+    fn reject_unapproved_actions() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let stop = AtomicBool::new(false);
         for name in ["write", "edit", "shell", "web_fetch"] {
-            let error = execute(&root, name, &json!({}), &stop, Some(&|_| false)).unwrap_err();
+            let error = execute(root, name, &json!({}), &stop, Some(&|_| false)).unwrap_err();
             assert!(error.to_string().contains("拒绝"));
         }
-        assert!(!tmp.path().join("x").exists());
+
         Ok(())
     }
 }
