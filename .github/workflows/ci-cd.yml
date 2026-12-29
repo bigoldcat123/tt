@@ -69,3 +69,29 @@ jobs:
           sha256sum tt-*.tar.gz > SHA256SUMS
           gh release create "$GITHUB_REF_NAME" tt-*.tar.gz SHA256SUMS \
             --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
+
+  verify-linux-arm64:
+    needs: release
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: tt-ubuntu-24.04-arm
+      - name: Verify public one-line install on Linux ARM64
+        shell: bash
+        run: |
+          test "$(uname -m)" = aarch64
+          tar -xzf tt-aarch64-unknown-linux-gnu.tar.gz
+          export HOME="$(mktemp -d)"
+          for attempt in 1 2 3 4 5; do
+            if bash <(curl -fsSL https://raw.githubusercontent.com/bigoldcat123/tt/master/install.sh) | tee install.log &&
+               grep -Fq "已安装 tt $GITHUB_REF_NAME " install.log; then
+              break
+            fi
+            sleep 10
+          done
+          grep -F "已安装 tt $GITHUB_REF_NAME " install.log
+          cmp tt "$HOME/.local/bin/tt"
+          file "$HOME/.local/bin/tt"
+          "$HOME/.local/bin/tt" --help
