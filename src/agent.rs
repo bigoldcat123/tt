@@ -96,11 +96,24 @@ impl Agent {
 
     fn execute_tool(&self, root: &Path, name: &str, raw: &str) -> Result<String> {
         let args: Value = serde_json::from_str(raw)?;
-        let target = ["command", "path", "pattern", "url"]
-            .iter()
-            .find_map(|key| args[key].as_str())
-            .unwrap_or("");
-        self.record(Kind::Tool, format!("{name}  {}", clip(target, 180)))?;
+        let label = if name == "shell" {
+            let description = args["description"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .context("缺少参数 description")?;
+            clip(
+                &description.split_whitespace().collect::<Vec<_>>().join(" "),
+                180,
+            )
+        } else {
+            let target = ["path", "pattern", "url"]
+                .iter()
+                .find_map(|key| args[key].as_str())
+                .unwrap_or("");
+            format!("{name}  {}", clip(target, 180))
+        };
+        self.record(Kind::Tool, label)?;
         let approve = |preview: &str| self.approve(preview);
         tools::execute(
             root,
@@ -440,7 +453,7 @@ mod tests {
             "cd {} && pwd > location",
             shell_words::quote(root.to_str().unwrap())
         );
-        let arguments = json!({"command": expected}).to_string();
+        let arguments = json!({"command": expected, "description": "记录当前工作目录"}).to_string();
         let server = thread::spawn(move || -> Result<()> {
             exchange(
                 &listener,
@@ -448,7 +461,7 @@ mod tests {
                     {"type":"function_call","name":"shell","call_id":"s",
                      "arguments":arguments},
                     {"type":"function_call","name":"shell","call_id":"d",
-                     "arguments":r#"{"command":"touch denied"}"#}
+                     "arguments":r#"{"command":"touch denied","description":"创建  denied 文件"}"#}
                 ]),
             )?;
             let second = exchange(
@@ -475,7 +488,7 @@ mod tests {
         let mut previews = Vec::new();
         loop {
             match job.events.recv_timeout(Duration::from_secs(5))? {
-                Event::Record(Kind::Tool, text) if text.starts_with("shell ") => {
+                Event::Record(Kind::Tool, text) if !text.starts_with('↳') => {
                     displayed.push(text);
                 }
                 Event::Approval(preview, tx) => {
@@ -493,13 +506,7 @@ mod tests {
             }
         }
         server.join().unwrap()?;
-        assert_eq!(
-            displayed,
-            [
-                format!("shell  {expected}"),
-                "shell  touch denied".to_owned()
-            ]
-        );
+        assert_eq!(displayed, ["记录当前工作目录", "创建 denied 文件"]);
         assert_eq!(previews, [expected.as_str(), "touch denied"]);
         assert!(!root.join("denied").exists());
         assert_eq!(
@@ -578,7 +585,7 @@ mod tests {
                 {"type":"function_call","call_id":"r","name":"read","arguments":r#"{"path":"test.txt","line":"1"}"#},
                 {"type":"function_call","call_id":"w","name":"write","arguments":r#"{"path":"ignored","content":"no"}"#},
                 {"type":"function_call","call_id":"s","name":"shell",
-                 "arguments":r#"{"command":"printf 你好; printf err >&2; exit 7"}"#}
+                 "arguments":r#"{"command":"printf 你好; printf err >&2; exit 7","description":"测试命令输出和退出码"}"#}
             ]);
             let first = exchange(&listener, calls.clone())?;
             assert_eq!(first["stream"], true);
@@ -598,7 +605,10 @@ mod tests {
                 shell["parameters"]["properties"]["command"]["type"],
                 "string"
             );
-            assert_eq!(shell["parameters"]["required"], json!(["command"]));
+            assert_eq!(
+                shell["parameters"]["required"],
+                json!(["command", "description"])
+            );
             assert_eq!(shell["parameters"]["additionalProperties"], false);
             let second = exchange(
                 &listener,

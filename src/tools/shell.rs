@@ -13,10 +13,16 @@ use std::{
 pub(super) const TOOL: Tool = Tool {
     name: "shell",
     description: "Run a non-interactive POSIX command in a fresh /bin/sh from the workspace root. Timeout 60s. Returns exit status, stdout and stderr.",
-    fields: &[(
-        "command",
-        "Pass the command directly to sh -c. Use relative paths.",
-    )],
+    fields: &[
+        (
+            "command",
+            "Pass the command directly to sh -c. Use relative paths.",
+        ),
+        (
+            "description",
+            "Briefly describe what the command does in one line in the user's language. Shown directly to the user.",
+        ),
+    ],
     requires_approval: true,
     run,
 };

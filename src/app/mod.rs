@@ -201,7 +201,7 @@ impl App {
                         self.partial.clear();
                     }
                     self.status = if kind == Kind::Tool && !text.starts_with('↳') {
-                        format!("执行 {}", text.split_whitespace().next().unwrap_or(""))
+                        format!("执行 {}", text.split("  ").next().unwrap_or(""))
                     } else {
                         "等待响应".into()
                     };
