@@ -1,5 +1,6 @@
 mod agent;
 mod api;
+mod app;
 mod cli;
 mod clipboard;
 mod commands;

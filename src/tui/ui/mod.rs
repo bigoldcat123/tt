@@ -3,7 +3,7 @@ mod editor;
 mod picker;
 mod screen;
 
-use super::App;
+use super::Tui;
 use crate::{session::Session, skills, workspace};
 use anyhow::Result;
 use crossterm::event::{
@@ -15,10 +15,10 @@ use std::time::Duration;
 
 const HELP: &str = "  /new         新建独立对话       Ctrl+N\n  /sessions    切换历史对话       Ctrl+L\n  /approval    查看工具权限，on 开启确认，off 完全访问\n  /skills      列出工作目录的 skill，可加关键词查找\n  /help        显示快捷键\n  /quit        退出               Ctrl+C\n\n  Ctrl+O 切换压缩 / 完整模式\n  Shift+Tab 切换推理强度（low → medium → high）\n  鼠标左键拖选，松开自动复制\n  Ctrl+V 粘贴截图或多张图片   退格删除图片\n  Enter 发送   Ctrl+J 换行   Ctrl+U 清空输入\n  生成时可继续输入，按 Enter 打断并发送新消息\n  滚轮或 PgUp / PgDn 滚动   Esc 取消生成或关闭面板";
 
-impl App {
+impl Tui {
     fn paste(&mut self, text: Option<String>) {
         self.clear_note();
-        if let Err(e) = self.editor.paste_from(&self.root, text) {
+        if let Err(e) = self.editor.paste_from(&self.core.root, text) {
             self.note = format!("粘贴失败  {e:#}");
         }
     }
@@ -27,11 +27,11 @@ impl App {
         let mut args = command.split_whitespace().skip(1);
         match (args.next(), args.next()) {
             (None, None) => {}
-            (Some("on"), None) => workspace::set_approval(&self.dir, true)?,
-            (Some("off"), None) => workspace::set_approval(&self.dir, false)?,
+            (Some("on"), None) => workspace::set_approval(&self.core.dir, true)?,
+            (Some("off"), None) => workspace::set_approval(&self.core.dir, false)?,
             _ => return Ok("用法  /approval [on|off]".into()),
         }
-        Ok(if workspace::approval_required(&self.dir)? {
+        Ok(if workspace::approval_required(&self.core.dir)? {
             "当前目录已开启确认。写入、编辑、Shell 和网页请求需逐次允许。\n/approval off 恢复完全访问"
                 .into()
         } else {
@@ -42,16 +42,16 @@ impl App {
     fn command(&mut self, command: &str) -> Result<bool> {
         self.clear_note();
         match command {
-            "/new" | "/sessions" | "/quit" if self.job.is_some() => {
+            "/new" | "/sessions" | "/quit" if self.core.job.is_some() => {
                 self.note = "请先按 Esc 停止当前任务".into();
             }
             "/new" => {
-                if !self.session.history.is_empty() {
-                    self.switch(Session::new(&self.dir)?);
+                if !self.core.session.history.is_empty() {
+                    self.switch(Session::new(&self.core.dir)?);
                 }
             }
             "/sessions" => {
-                self.picker = Picker::open(&self.dir, &self.session.path)?;
+                self.picker = Picker::open(&self.core.dir, &self.core.session.path)?;
             }
             cmd if cmd.split_whitespace().next() == Some("/approval") => {
                 self.note = self
@@ -59,7 +59,7 @@ impl App {
                     .unwrap_or_else(|e| format!("无法访问权限设置  {e}"));
             }
             cmd if cmd.split_whitespace().next() == Some("/skills") => {
-                let list = skills::list(&self.root, &cmd["/skills".len()..]);
+                let list = skills::list(&self.core.root, &cmd["/skills".len()..]);
                 if list.items.is_empty() {
                     self.note = skills::empty_message();
                 } else {
@@ -98,11 +98,8 @@ impl App {
         if self.handle_picker_key(key, cancel) {
             return Ok(false);
         }
-        if let Some(job) = &self.job
-            && (cancel || key == Key::Esc)
-        {
-            job.cancel();
-            self.restart_with_approval = None;
+        if self.core.job.is_some() && (cancel || key == Key::Esc) {
+            self.core.cancel();
             self.approval = None;
             self.status = "正在取消".into();
         } else if key == Key::PageUp {
@@ -129,11 +126,11 @@ impl App {
                 Key::Char('n') if ctrl => return self.command("/new"),
                 Key::Char('l') if ctrl => return self.command("/sessions"),
                 Key::BackTab | Key::Tab
-                    if self.job.is_none()
+                    if self.core.job.is_none()
                         && (event.modifiers == Mods::SHIFT
                             || (key == Key::BackTab && event.modifiers.is_empty())) =>
                 {
-                    self.config.effort = self.config.effort.next();
+                    self.core.config.effort = self.core.config.effort.next();
                 }
                 Key::Enter if event.modifiers.intersects(Mods::ALT | Mods::SHIFT) => {
                     self.editor.insert("\n")
@@ -154,14 +151,14 @@ impl App {
     }
 }
 
-pub(super) fn run(mut app: App) -> Result<()> {
+pub(super) fn run(mut app: Tui) -> Result<()> {
     let mut screen = screen::Screen::enter()?;
     let mut dirty = true;
     let mut last_second = 0;
     loop {
         dirty |= app.poll_job()?;
-        if app.compact && app.job.is_some() {
-            let second = app.started.elapsed().as_secs();
+        if app.compact && app.core.job.is_some() {
+            let second = app.core.started.elapsed().as_secs();
             dirty |= second != last_second;
             last_second = second;
         }
@@ -169,7 +166,7 @@ pub(super) fn run(mut app: App) -> Result<()> {
             screen.render(&mut app)?;
             dirty = false;
         }
-        if app.job.is_some() && !event::poll(Duration::from_millis(40))? {
+        if app.core.job.is_some() && !event::poll(Duration::from_millis(40))? {
             continue;
         }
         match event::read()? {
@@ -211,7 +208,7 @@ mod tests {
     use serde_json::{Value, json};
     use std::{fs, io::Write, thread, time::Instant};
 
-    fn poll_until(app: &mut App, ready: impl Fn(&App) -> bool) -> Result<()> {
+    fn poll_until(app: &mut Tui, ready: impl Fn(&Tui) -> bool) -> Result<()> {
         let start = Instant::now();
         while !ready(app) {
             ensure!(start.elapsed() < Duration::from_secs(5), "等待工作线程超时");
@@ -224,9 +221,9 @@ mod tests {
     #[test]
     fn retries_without_summary_and_remembers_rejection() -> Result<()> {
         let tmp = tempfile::tempdir()?;
-        let mut app = App::open(tmp.path().into())?;
+        let mut app = Tui::open(tmp.path().into())?;
         let (listener, config) = mock_endpoint()?;
-        app.config = config;
+        app.core.config = config;
         app.command("第一轮")?;
         let (mut stream, mut first) = receive(&listener)?;
         let error = json!({"error":{"message":"Unsupported parameter: reasoning.summary"}});
@@ -246,23 +243,23 @@ mod tests {
         let mut fallback = answer.clone();
         fallback[0]["reasoning_content"] = json!("检查文件");
         assert_eq!(exchange(&listener, fallback)?, first);
-        poll_until(&mut app, |app| app.job.is_none())?;
-        assert_eq!(app.session.history[1].kind, Kind::Reasoning);
-        assert_eq!(app.session.history[1].text, "检查文件");
+        poll_until(&mut app, |app| app.core.job.is_none())?;
+        assert_eq!(app.core.session.history[1].kind, Kind::Reasoning);
+        assert_eq!(app.core.session.history[1].text, "检查文件");
         app.command("第二轮")?;
         let next = exchange(&listener, answer)?;
         assert_eq!(next["reasoning"], json!({"effort":"high"}));
-        poll_until(&mut app, |app| app.job.is_none())?;
-        assert_eq!(app.session.history.len(), 5);
+        poll_until(&mut app, |app| app.core.job.is_none())?;
+        assert_eq!(app.core.session.history.len(), 5);
         Ok(())
     }
 
     #[test]
     fn streams_reasoning_without_duplicating_completed_content() -> Result<()> {
         let tmp = tempfile::tempdir()?;
-        let mut app = App::open(tmp.path().into())?;
+        let mut app = Tui::open(tmp.path().into())?;
         let (listener, config) = mock_endpoint()?;
-        app.config = config;
+        app.core.config = config;
         app.command("检查")?;
         let (mut stream, _) = receive(&listener)?;
         write!(
@@ -276,7 +273,7 @@ mod tests {
         ] {
             write!(stream, "data: {event}\n\n")?;
         }
-        poll_until(&mut app, |app| app.partial == "完成")?;
+        poll_until(&mut app, |app| app.core.partial == "完成")?;
         assert_eq!(app.reasoning, "检查文件");
         let completed = json!({"type":"response.completed","response":{
             "reasoning_content":"检查文件",
@@ -284,9 +281,9 @@ mod tests {
         }});
         write!(stream, "data: {completed}\n\n")?;
         drop(stream);
-        poll_until(&mut app, |app| app.job.is_none())?;
+        poll_until(&mut app, |app| app.core.job.is_none())?;
         assert!(app.reasoning.is_empty());
-        let path = app.session.path.clone();
+        let path = app.core.session.path.clone();
         drop(app);
         let restored = Session::load(path)?;
         assert_eq!(restored.history.len(), 3);
@@ -299,9 +296,9 @@ mod tests {
     #[test]
     fn streams_and_restores_one_summary_before_answer() -> Result<()> {
         let tmp = tempfile::tempdir()?;
-        let mut app = App::open(tmp.path().into())?;
+        let mut app = Tui::open(tmp.path().into())?;
         let (listener, config) = mock_endpoint()?;
-        app.config = config;
+        app.core.config = config;
         app.command("检查")?;
         let (mut stream, _) = receive(&listener)?;
         write!(
@@ -323,9 +320,9 @@ mod tests {
         ]}});
         write!(stream, "data: {completed}\n\n")?;
         drop(stream);
-        poll_until(&mut app, |app| app.job.is_none())?;
+        poll_until(&mut app, |app| app.core.job.is_none())?;
         assert!(app.summary.is_empty());
-        let path = app.session.path.clone();
+        let path = app.core.session.path.clone();
         drop(app);
         let restored = Session::load(path)?;
         assert_eq!(restored.history.len(), 3);
@@ -338,9 +335,9 @@ mod tests {
     #[test]
     fn enter_interrupts_stream_and_replays_followups_once() -> Result<()> {
         let tmp = tempfile::tempdir()?;
-        let mut app = App::open(tmp.path().into())?;
+        let mut app = Tui::open(tmp.path().into())?;
         let (listener, config) = mock_endpoint()?;
-        app.config = config;
+        app.core.config = config;
         let server = thread::spawn(move || -> Result<Value> {
             let (mut stream, _) = receive(&listener)?;
             let summary =
@@ -360,7 +357,7 @@ mod tests {
         });
         let enter = KeyEvent::new(Key::Enter, Mods::NONE);
         app.command("原问题")?;
-        poll_until(&mut app, |app| app.partial == "半句话")?;
+        poll_until(&mut app, |app| app.core.partial == "半句话")?;
         assert_eq!(app.summary, "检查文件");
         app.key(enter, 10)?;
         app.key(KeyEvent::new(Key::Char('改'), Mods::NONE), 10)?;
@@ -368,18 +365,20 @@ mod tests {
         app.paste(Some("简短些".into()));
         app.key(KeyEvent::new(Key::Backspace, Mods::NONE), 10)?;
         assert_eq!(app.editor.text, "改\n简短");
-        assert!(!app.job.as_ref().unwrap().cancelled());
-        assert_eq!(app.session.history.len(), 1);
+        assert!(!app.core.job.as_ref().unwrap().cancelled());
+        assert_eq!(app.core.session.history.len(), 1);
 
         app.key(enter, 10)?;
-        assert!(app.job.as_ref().unwrap().cancelled());
-        assert!(app.summary.is_empty() && app.partial.is_empty() && app.editor.text.is_empty());
+        assert!(app.core.job.as_ref().unwrap().cancelled());
+        assert!(
+            app.summary.is_empty() && app.core.partial.is_empty() && app.editor.text.is_empty()
+        );
         app.paste(Some("用中文".into()));
         app.key(enter, 10)?;
         app.paste(Some("下一条草稿".into()));
-        poll_until(&mut app, |app| app.job.is_none())?;
+        poll_until(&mut app, |app| app.core.job.is_none())?;
         assert_eq!(app.editor.text, "下一条草稿");
-        let history = &app.session.history;
+        let history = &app.core.session.history;
         assert_eq!(history.len(), 5);
         assert_eq!(history[1].kind, Kind::Notice);
         assert!(history[1].text.contains("[未完成] 半句话"));
@@ -399,34 +398,34 @@ mod tests {
     #[test]
     fn escape_stops_pending_restart_and_preserves_draft() -> Result<()> {
         let tmp = tempfile::tempdir()?;
-        let mut app = App::open(tmp.path().into())?;
+        let mut app = Tui::open(tmp.path().into())?;
         let (_listener, config) = mock_endpoint()?;
-        app.config = config;
+        app.core.config = config;
         app.command("原问题")?;
-        let path = app.session.path.clone();
+        let path = app.core.session.path.clone();
         for command in ["/new", "/sessions", "/quit", "/help"] {
             assert!(!app.command(command)?);
             assert!(app.picker.is_none());
-            assert_eq!(app.session.path, path);
-            assert!(!app.job.as_ref().unwrap().cancelled());
+            assert_eq!(app.core.session.path, path);
+            assert!(!app.core.job.as_ref().unwrap().cancelled());
         }
         app.command("补充")?;
         app.editor.insert("草稿");
         app.key(KeyEvent::new(Key::Esc, Mods::NONE), 10)?;
-        poll_until(&mut app, |app| app.job.is_none())?;
+        poll_until(&mut app, |app| app.core.job.is_none())?;
         assert_eq!(app.editor.text, "草稿");
-        assert_eq!(app.session.history[1].text, "补充");
+        assert_eq!(app.core.session.history[1].text, "补充");
         Ok(())
     }
 
     #[test]
     fn skills_command_searches_locally_and_refreshes() -> Result<()> {
         let tmp = tempfile::tempdir()?;
-        let mut app = App::open(tmp.path().into())?;
+        let mut app = Tui::open(tmp.path().into())?;
         app.command("/skills")?;
         assert!(!app.note.contains("tt/skills"));
         assert!(app.note.contains("./.agents"));
-        let local = app.root.join(".agents/release");
+        let local = app.core.root.join(".agents/release");
         fs::create_dir_all(&local)?;
         fs::write(local.join("SKILL.md"), "发布步骤")?;
         app.command("/skills release")?;
@@ -435,7 +434,7 @@ mod tests {
             ".agents/release/SKILL.md"
         );
         fs::remove_file(local.join("SKILL.md"))?;
-        let dir = app.root.join(".agents/skills/check");
+        let dir = app.core.root.join(".agents/skills/check");
         fs::create_dir_all(&dir)?;
         fs::write(
             dir.join("SKILL.md"),
@@ -454,7 +453,7 @@ mod tests {
         fs::remove_file(dir.join("SKILL.md"))?;
         app.command("/skills")?;
         assert!(app.note.contains("未找到"));
-        assert!(app.job.is_none() && app.session.history.is_empty());
+        assert!(app.core.job.is_none() && app.core.session.history.is_empty());
         Ok(())
     }
 
@@ -462,9 +461,9 @@ mod tests {
     fn shift_tab_cycles_effort_without_changing_draft() -> Result<()> {
         use crate::api::Effort;
         let tmp = tempfile::tempdir()?;
-        let mut app = App::open(tmp.path().into())?;
+        let mut app = Tui::open(tmp.path().into())?;
         app.editor.insert("草稿");
-        assert_eq!(app.config.effort, Effort::Medium);
+        assert_eq!(app.core.config.effort, Effort::Medium);
         for (key, mods, expected) in [
             (Key::Tab, Mods::NONE, Effort::Medium),
             (Key::BackTab, Mods::SHIFT, Effort::High),
@@ -472,7 +471,7 @@ mod tests {
             (Key::Tab, Mods::SHIFT, Effort::Medium),
         ] {
             assert!(!app.key(KeyEvent::new(key, mods), 10)?);
-            assert_eq!(app.config.effort, expected);
+            assert_eq!(app.core.config.effort, expected);
         }
         assert_eq!(app.editor.text, "草稿");
         assert_eq!(app.editor.display().1, "草稿".len());

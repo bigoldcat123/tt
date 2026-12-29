@@ -1,10 +1,11 @@
 //! 会话列表、选中位置和选择器按键。
-use super::App;
+use super::Tui;
 use crate::session::{self, Session};
 use anyhow::Result;
 use crossterm::event::KeyCode as Key;
 use std::path::{Path, PathBuf};
 
+/// 历史会话选择器，保存可切换的会话列表和当前选中项。
 pub(in crate::tui) struct Picker {
     pub(super) items: Vec<(PathBuf, String)>,
     pub(super) index: usize,
@@ -21,7 +22,7 @@ impl Picker {
     }
 }
 
-impl App {
+impl Tui {
     pub(super) fn handle_picker_key(&mut self, key: Key, cancel: bool) -> bool {
         let Some(picker) = &mut self.picker else {
             return false;
@@ -31,7 +32,7 @@ impl App {
             Key::Down => picker.index = (picker.index + 1).min(picker.items.len() - 1),
             Key::Enter => {
                 let path = picker.items[picker.index].0.clone();
-                if path != self.session.path {
+                if path != self.core.session.path {
                     match Session::load(path) {
                         Ok(session) => self.switch(session),
                         Err(e) => self.note = e.to_string(),
@@ -54,15 +55,15 @@ mod tests {
     #[test]
     fn cancel_preserves_draft_and_enter_switches_sessions() -> Result<()> {
         let tmp = tempfile::tempdir()?;
-        let mut app = App::open(tmp.path().into())?;
-        let current = app.session.path.clone();
-        let other = Session::new(&app.dir)?.path.clone();
+        let mut app = Tui::open(tmp.path().into())?;
+        let current = app.core.session.path.clone();
+        let other = Session::new(&app.core.dir)?.path.clone();
         app.editor.insert("草稿");
         let open = KeyEvent::new(Key::Char('l'), Mods::CONTROL);
         app.key(open, 10)?;
         assert!(!app.key(KeyEvent::new(Key::Char('c'), Mods::CONTROL), 10)?);
         assert!(app.picker.is_none());
-        assert_eq!(app.session.path, current);
+        assert_eq!(app.core.session.path, current);
         assert_eq!(app.editor.text, "草稿");
 
         app.key(open, 10)?;
@@ -76,7 +77,7 @@ mod tests {
         app.key(KeyEvent::new(direction, Mods::NONE), 10)?;
         app.key(KeyEvent::new(Key::Enter, Mods::NONE), 10)?;
         assert!(app.picker.is_none());
-        assert_eq!(app.session.path, other);
+        assert_eq!(app.core.session.path, other);
         assert!(app.editor.text.is_empty());
         Ok(())
     }

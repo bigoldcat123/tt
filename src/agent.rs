@@ -87,7 +87,7 @@ impl Agent {
         let (tx, rx) = mpsc::sync_channel(1);
         self.tx.send(Event::Approval(preview.into(), tx)).is_ok() && rx.recv() == Ok(true)
     }
-
+    /// 发送一条需要被写入到session中的记录。
     fn record(&self, kind: Kind, text: String) -> Result<()> {
         self.tx
             .send(Event::Record(kind, text))

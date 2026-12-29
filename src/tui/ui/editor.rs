@@ -8,6 +8,7 @@ use crossterm::event::KeyCode as Key;
 use serde_json::{Value, json};
 use std::{borrow::Cow, path::Path};
 
+/// 消息编辑器，管理文本、光标和待发送的图片，并按输入顺序组装消息。
 #[derive(Default)]
 pub(in crate::tui) struct Editor {
     pub(super) text: String,

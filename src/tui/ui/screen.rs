@@ -1,4 +1,4 @@
-use super::App;
+use super::Tui;
 use crate::{api::Effort, message::Kind, skills};
 use crossterm::{
     cursor::{Hide, MoveTo, Show},
@@ -28,6 +28,7 @@ const PLAIN: Color = Color::Reset;
 type Row = (Color, Line);
 type Point = (usize, usize); // row, display column
 
+/// 排版后的一行终端内容，记录文本、装饰区域、换行和选区信息，供绘制和复制使用。
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Line {
     text: String,
@@ -335,8 +336,8 @@ fn thinking_tail(text: &str, mut width: usize) -> String {
 }
 
 // Consume one turn backwards, leaving the user bubble for the next iteration.
-fn compact_turn(app: &App, end: &mut usize, width: usize, active: bool) -> Vec<Row> {
-    let history = &app.session.history;
+fn compact_turn(app: &Tui, end: &mut usize, width: usize, active: bool) -> Vec<Row> {
+    let history = &app.core.session.history;
     let stop = *end;
     while *end > 0 && history[*end - 1].kind != Kind::User {
         *end -= 1;
@@ -350,7 +351,7 @@ fn compact_turn(app: &App, end: &mut usize, width: usize, active: bool) -> Vec<R
     let mut answer = None;
     let (color, mut line, elapsed) = if active {
         // Record and Done can arrive in separate frames.
-        if app.partial.is_empty() {
+        if app.core.partial.is_empty() {
             answer = last.filter(|e| e.kind == Kind::Assistant);
         }
         let mut status = app.status.clone();
@@ -369,7 +370,7 @@ fn compact_turn(app: &App, end: &mut usize, width: usize, active: bool) -> Vec<R
         (
             color,
             format!("  ● {status}"),
-            Some(app.started.elapsed().as_secs()),
+            Some(app.core.started.elapsed().as_secs()),
         )
     } else if let Some(entry) = last.filter(|e| e.kind == Kind::Assistant) {
         answer = Some(entry);
@@ -420,9 +421,9 @@ fn compact_turn(app: &App, end: &mut usize, width: usize, active: bool) -> Vec<R
     rows
 }
 
-fn transcript(app: &mut App, width: usize, height: usize) -> Vec<Row> {
+fn transcript(app: &mut Tui, width: usize, height: usize) -> Vec<Row> {
     let mut rows = vec![];
-    if app.session.history.is_empty() {
+    if app.core.session.history.is_empty() {
         rows.push((AQUA, "  开始新对话".into()));
         rows.push((
             SOFT,
@@ -439,8 +440,8 @@ fn transcript(app: &mut App, width: usize, height: usize) -> Vec<Row> {
             bubble(&mut rows, &Kind::Reasoning, &app.reasoning, width);
         }
     }
-    if !app.partial.is_empty() {
-        bubble(&mut rows, &Kind::Assistant, &app.partial, width);
+    if !app.core.partial.is_empty() {
+        bubble(&mut rows, &Kind::Assistant, &app.core.partial, width);
     }
     let list_start = rows.len();
     if let Some(list) = &app.skill_list {
@@ -454,7 +455,7 @@ fn transcript(app: &mut App, width: usize, height: usize) -> Vec<Row> {
     // Only wrap the visible tail of long conversations.
     let mut chunks = Vec::new();
     let mut len = rows.len();
-    let history = &app.session.history;
+    let history = &app.core.session.history;
     // Count forwards so a result keeps its call's color when scrolling backwards.
     let mut calls = 0;
     let tool_colors: Vec<_> = history
@@ -470,7 +471,7 @@ fn transcript(app: &mut App, width: usize, height: usize) -> Vec<Row> {
         })
         .collect();
     let mut end = history.len();
-    let mut active = app.compact && app.job.is_some();
+    let mut active = app.compact && app.core.job.is_some();
     while end > 0 && len < height + scroll {
         let mut chunk = vec![];
         if app.compact && (active || history[end - 1].kind != Kind::User) {
@@ -502,6 +503,7 @@ fn transcript(app: &mut App, width: usize, height: usize) -> Vec<Row> {
         .collect()
 }
 
+/// 管理终端显示与恢复，缓存上次绘制的内容，并处理鼠标选区和复制提示。
 pub struct Screen {
     previous: Vec<Row>,
     drag: Option<(Point, Point)>,
@@ -590,7 +592,7 @@ impl Screen {
         self.height.saturating_sub(10).max(1)
     }
 
-    pub fn render(&mut self, app: &mut App) -> io::Result<()> {
+    pub fn render(&mut self, app: &mut Tui) -> io::Result<()> {
         // Keep the visible rows fixed during a drag, even as the agent streams.
         if let Some((a, b)) = self.drag {
             let mut out = io::BufWriter::new(io::stdout().lock());
@@ -628,7 +630,7 @@ impl Screen {
                 .into(),
             ));
             for (i, (path, title)) in picker.items.iter().enumerate().skip(start).take(count) {
-                let marker = if *path == app.session.path {
+                let marker = if *path == app.core.session.path {
                     "●"
                 } else {
                     " "
@@ -680,7 +682,7 @@ impl Screen {
             rows.resize(body, (PLAIN, Line::default()));
             let mode = if app.compact { "压缩" } else { "完整" };
             let mut status = format!("─ {mode} · Ctrl+O ");
-            if let Some(job) = &app.job {
+            if let Some(job) = &app.core.job {
                 if !app.compact {
                     status.push_str(&format!("· {} ", app.status));
                 }
@@ -690,7 +692,7 @@ impl Screen {
                 }
             }
             let rule = "─".repeat(width.saturating_sub(columns(&status)));
-            let color = if app.job.is_some() { AQUA } else { SOFT };
+            let color = if app.core.job.is_some() { AQUA } else { SOFT };
             rows.push((color, format!("{status}{rule}").into()));
             cursor = Some(((4 + cx) as u16, (rows.len() + cy - start) as u16));
             for (i, line) in lines.into_iter().skip(start).take(count).enumerate() {
@@ -705,10 +707,12 @@ impl Screen {
         rows.push((
             AQUA,
             footer(
-                &app.config.model,
-                app.config.effort,
-                self.copy_notice.as_deref().unwrap_or(&app.session.title),
-                &app.root.to_string_lossy(),
+                &app.core.config.model,
+                app.core.config.effort,
+                self.copy_notice
+                    .as_deref()
+                    .unwrap_or(&app.core.session.title),
+                &app.core.root.to_string_lossy(),
                 width,
             )
             .into(),
@@ -770,7 +774,7 @@ fn paint(out: &mut impl Write, row: usize, color: Color, line: &Line) -> io::Res
 mod tests {
     use super::*;
 
-    fn toggle_mode(app: &mut App) -> anyhow::Result<()> {
+    fn toggle_mode(app: &mut Tui) -> anyhow::Result<()> {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         let key = KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL);
         assert!(!app.key(key, 10)?);
@@ -780,7 +784,7 @@ mod tests {
     #[test]
     fn compact_groups_turns_and_keeps_the_final_answer() -> anyhow::Result<()> {
         let tmp = tempfile::tempdir()?;
-        let mut app = App::open(tmp.path().into())?;
+        let mut app = Tui::open(tmp.path().into())?;
         app.clear_note();
         for (kind, text) in [
             (Kind::User, "问题一"),
@@ -792,14 +796,15 @@ mod tests {
             (Kind::Tool, "↳ 返回 10 字节"),
             (Kind::Reasoning, "中间思考"),
         ] {
-            app.session.append(kind, text.into())?;
+            app.core.session.append(kind, text.into())?;
         }
-        app.session
+        app.core
+            .session
             .append_timed(Kind::Assistant, "答复一\n第二行".into(), Some(8))?;
-        app.session.append(Kind::User, "问题二".into())?;
-        app.session.append(Kind::Assistant, "答复二".into())?;
+        app.core.session.append(Kind::User, "问题二".into())?;
+        app.core.session.append(Kind::Assistant, "答复二".into())?;
         drop(app);
-        let mut app = App::open(tmp.path().into())?;
+        let mut app = Tui::open(tmp.path().into())?;
         app.clear_note();
         let rows = transcript(&mut app, 60, 64);
         let lines: Vec<_> = rows
@@ -836,11 +841,11 @@ mod tests {
         assert_eq!(thinking_tail("旧字a新", 4), "a新");
         assert_eq!(thinking_tail("第一行\r\n  第二行\t", 13), "第一行 第二行");
         let tmp = tempfile::tempdir()?;
-        let mut app = App::open(tmp.path().into())?;
+        let mut app = Tui::open(tmp.path().into())?;
         let (_listener, config) = crate::agent::mock::mock_endpoint()?;
-        app.config = config;
+        app.core.config = config;
         app.command("检查")?;
-        app.session.append(Kind::Tool, "read  file".into())?;
+        app.core.session.append(Kind::Tool, "read  file".into())?;
         app.status = "思考中".into();
         app.reasoning = "最早的内容".repeat(30);
         app.reasoning.push_str("\n最新片段");
@@ -867,13 +872,14 @@ mod tests {
     #[test]
     fn compact_streams_answer_below_one_progress_line() -> anyhow::Result<()> {
         let tmp = tempfile::tempdir()?;
-        let mut app = App::open(tmp.path().into())?;
+        let mut app = Tui::open(tmp.path().into())?;
         let (_listener, config) = crate::agent::mock::mock_endpoint()?;
-        app.config = config;
+        app.core.config = config;
         app.command("运行")?;
         app.editor.insert("草稿");
         assert_eq!(transcript(&mut app, 28, 20).len(), 5);
-        app.session
+        app.core
+            .session
             .append(Kind::Tool, format!("shell  {}\n下一行", "命令".repeat(40)))?;
         app.status = "执行 shell".into();
         let rows = transcript(&mut app, 28, 20);
@@ -881,7 +887,7 @@ mod tests {
         assert!(rows[4].1.text.contains("1 次调用"));
         assert!(columns(&rows[4].1.text) <= 28);
         app.summary = "摘要内容".into();
-        app.partial = "正在输出".into();
+        app.core.partial = "正在输出".into();
         app.status = "生成中".into();
         let rows = transcript(&mut app, 28, 20);
         assert_eq!(rows.len(), 7);
@@ -889,7 +895,7 @@ mod tests {
         assert_eq!(rows[5].0, PLAIN);
         assert_eq!(rows[5].1.text.trim(), "正在输出");
         assert!(!rows.iter().any(|(_, line)| line.text.contains("摘要内容")));
-        app.partial.push_str("第二段");
+        app.core.partial.push_str("第二段");
         let rows = transcript(&mut app, 28, 20);
         assert_eq!(rows[5].1.text.trim(), "正在输出第二段");
         toggle_mode(&mut app)?;
@@ -897,12 +903,13 @@ mod tests {
         assert!(full.iter().any(|(_, l)| l.text.contains("摘要内容")));
         assert!(full.iter().any(|(_, l)| l.text.contains("正在输出")));
         assert_eq!(app.editor.text, "草稿");
-        assert!(!app.job.as_ref().unwrap().cancelled());
+        assert!(!app.core.job.as_ref().unwrap().cancelled());
         toggle_mode(&mut app)?;
-        app.session
-            .append(Kind::Assistant, std::mem::take(&mut app.partial))?;
+        app.core
+            .session
+            .append(Kind::Assistant, std::mem::take(&mut app.core.partial))?;
         assert_eq!(transcript(&mut app, 28, 20), rows);
-        app.session.append(Kind::Tool, "read  file".into())?;
+        app.core.session.append(Kind::Tool, "read  file".into())?;
         app.status = "执行 read".into();
         assert_eq!(transcript(&mut app, 28, 20).len(), 5);
         Ok(())
@@ -929,7 +936,7 @@ mod tests {
     #[test]
     fn skill_list_opens_at_top_and_scrolls_to_last_path() -> anyhow::Result<()> {
         let tmp = tempfile::tempdir()?;
-        let mut app = App::open(tmp.path().into())?;
+        let mut app = Tui::open(tmp.path().into())?;
         for name in ["first", "second"] {
             let dir = tmp.path().join(".agents/skills").join(name);
             std::fs::create_dir_all(&dir)?;
@@ -965,14 +972,18 @@ mod tests {
     #[test]
     fn tools_cycle_colors_in_pairs() -> anyhow::Result<()> {
         let tmp = tempfile::tempdir()?;
-        let mut app = App::open(tmp.path().into())?;
+        let mut app = Tui::open(tmp.path().into())?;
         app.clear_note();
         toggle_mode(&mut app)?;
-        app.session.append(Kind::User, "检查".into())?;
-        app.session.append(Kind::Reasoning, "正在检查".into())?;
+        app.core.session.append(Kind::User, "检查".into())?;
+        app.core
+            .session
+            .append(Kind::Reasoning, "正在检查".into())?;
         for _ in 0..=TOOL_COLORS.len() {
-            app.session.append(Kind::Tool, "read  file".into())?;
-            app.session.append(Kind::Tool, "↳ 返回 3 字节".into())?;
+            app.core.session.append(Kind::Tool, "read  file".into())?;
+            app.core
+                .session
+                .append(Kind::Tool, "↳ 返回 3 字节".into())?;
         }
         let rows = transcript(&mut app, 40, 60);
         assert_eq!(rows[4], (THINKING, Line::from("正在检查").padded("  ")));

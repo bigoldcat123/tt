@@ -1,6 +1,7 @@
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
+/// tt 的命令行参数，包含各子命令共用的工作目录和可选的子命令。
 #[derive(Parser)]
 #[command(
     version,
@@ -22,6 +23,7 @@ pub struct Cli {
     pub command: Option<Command>,
 }
 
+/// 选择交互式对话或单轮无头执行。省略子命令时默认使用 `Chat`。
 #[derive(Subcommand)]
 pub enum Command {
     /// 启动交互模式
@@ -29,8 +31,9 @@ pub enum Command {
         after_help = "会话与图片保存在工作目录的 .tt/ 下。\nShift+Tab 切换推理强度  Ctrl+V 粘贴图片  Ctrl+N 新建  Ctrl+L 会话列表  /help 帮助  Ctrl+C 取消或退出"
     )]
     Chat,
-    /// 一次性无头执行，仅输出最终结果（暂未实现）
+    /// 一次性无头执行，仅输出最终结果
     Exec {
+        /// 省略时从标准输入读取
         #[arg(value_name = "提示词")]
         prompt: Option<String>,
     },
