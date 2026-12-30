@@ -1,3 +1,4 @@
+use crate::api::Effort;
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
@@ -33,6 +34,10 @@ pub enum Command {
     Chat,
     /// 一次性无头执行，仅输出最终结果
     Exec {
+        /// 本次任务的思考强度，默认 medium
+        #[arg(long = "effor", value_enum, value_name = "思考强度")]
+        effort: Option<Effort>,
+
         /// 省略时从标准输入读取
         #[arg(value_name = "提示词")]
         prompt: Option<String>,

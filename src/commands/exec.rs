@@ -1,4 +1,5 @@
 use crate::{
+    api::Effort,
     app::{App, Update},
     message::Kind,
     session::Session,
@@ -10,7 +11,7 @@ use std::{
     path::PathBuf,
 };
 
-pub fn run(directory: PathBuf, prompt: Option<String>) -> Result<()> {
+pub fn run(directory: PathBuf, prompt: Option<String>, effort: Option<Effort>) -> Result<()> {
     let prompt = match prompt {
         Some(text) => text,
         None if !io::stdin().is_terminal() => io::read_to_string(io::stdin())?,
@@ -19,6 +20,9 @@ pub fn run(directory: PathBuf, prompt: Option<String>) -> Result<()> {
     let prompt = prompt.trim();
     ensure!(!prompt.is_empty(), "提示词不能为空");
     let mut app = App::open(directory, Session::new)?;
+    if let Some(effort) = effort {
+        app.config.effort = effort;
+    }
     let answer = execute(&mut app, prompt)?;
     writeln!(io::stdout().lock(), "{answer}")?;
     Ok(())
