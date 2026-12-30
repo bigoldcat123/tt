@@ -1,6 +1,7 @@
 mod agent;
 mod api;
 mod app;
+pub mod background;
 mod cli;
 mod clipboard;
 mod commands;

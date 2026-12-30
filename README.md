@@ -44,12 +44,12 @@ unset OPENAI_API_KEY
 
 ```bash
 tt exec "解释这个项目的启动流程"
-tt exec --effor high "分析项目中的并发问题"
+tt exec --effort high "分析项目中的并发问题"
 tt -C ./project exec "分析项目的模块依赖" > result.md
 printf '列出项目里的测试文件' | tt exec
 ```
 
-`--effor` 设置本次任务的思考强度，可选 `low`、`medium`（默认）或 `high`。
+`--effort` 设置本次任务的思考强度，可选 `low`、`medium`（默认）或 `high`。
 
 每次运行 `exec` 都会新建独立会话，不加载已有对话，并把本轮消息、工具调用和结果保存在 `.tt/`。标准输出只包含最终回复。任务失败时，错误写入标准错误，退出码非零。
 
