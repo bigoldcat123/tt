@@ -7,6 +7,7 @@ mod read;
 mod shell;
 mod web_fetch;
 mod write;
+mod write_stdin;
 
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -40,6 +41,7 @@ const TOOLS: &[Tool] = &[
     glob::TOOL,
     grep::TOOL,
     shell::TOOL,
+    write_stdin::TOOL,
     web_fetch::TOOL,
 ];
 
@@ -183,7 +185,7 @@ mod tests {
         let tmp = tempfile::tempdir()?;
         let root = tmp.path();
         let stop = AtomicBool::new(false);
-        for name in ["write", "edit", "shell", "web_fetch"] {
+        for name in ["write", "edit", "shell", "write_stdin", "web_fetch"] {
             let error = execute(root, name, &json!({}), &stop, Some(&|_| false)).unwrap_err();
             assert!(error.to_string().contains("拒绝"));
         }
