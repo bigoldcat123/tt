@@ -455,7 +455,9 @@ mod tests {
             "cd {} && pwd > location",
             shell_words::quote(root.to_str().unwrap())
         );
-        let arguments = json!({"command": expected, "description": "记录当前工作目录"}).to_string();
+        let arguments =
+            json!({"command": expected, "description": "记录当前工作目录", "background": false})
+                .to_string();
         let server = thread::spawn(move || -> Result<()> {
             exchange(
                 &listener,
@@ -463,7 +465,7 @@ mod tests {
                     {"type":"function_call","name":"shell","call_id":"s",
                      "arguments":arguments},
                     {"type":"function_call","name":"shell","call_id":"d",
-                     "arguments":r#"{"command":"touch denied","description":"创建  denied 文件"}"#}
+                     "arguments":r#"{"command":"touch denied","description":"创建  denied 文件","background":false}"#}
                 ]),
             )?;
             let second = exchange(
@@ -587,7 +589,7 @@ mod tests {
                 {"type":"function_call","call_id":"r","name":"read","arguments":r#"{"path":"test.txt","line":"1"}"#},
                 {"type":"function_call","call_id":"w","name":"write","arguments":r#"{"path":"ignored","content":"no"}"#},
                 {"type":"function_call","call_id":"s","name":"shell",
-                 "arguments":r#"{"command":"printf 你好; printf err >&2; exit 7","description":"测试命令输出和退出码"}"#}
+                 "arguments":r#"{"command":"printf 你好; printf err >&2; exit 7","description":"测试命令输出和退出码","background":false}"#}
             ]);
             let first = exchange(&listener, calls.clone())?;
             assert_eq!(first["stream"], true);
@@ -604,12 +606,16 @@ mod tests {
             assert!(shell["description"].as_str().unwrap().contains("/bin/sh"));
             assert_eq!(shell["strict"], true);
             assert_eq!(
+                shell["parameters"]["properties"]["background"]["type"],
+                "boolean"
+            );
+            assert_eq!(
                 shell["parameters"]["properties"]["command"]["type"],
                 "string"
             );
             assert_eq!(
                 shell["parameters"]["required"],
-                json!(["command", "description"])
+                json!(["command", "description", "background"])
             );
             assert_eq!(shell["parameters"]["additionalProperties"], false);
             let second = exchange(

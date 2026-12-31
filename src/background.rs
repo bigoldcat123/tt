@@ -3,11 +3,22 @@ use std::{
     collections::{HashMap, VecDeque},
     io::{self, Read, Write},
     os::unix::process::CommandExt,
+    path::Path,
     process::{Child, ChildStdin, Command, Stdio},
-    sync::{Arc, Condvar, Mutex},
+    sync::{Arc, Condvar, LazyLock, Mutex},
     thread,
     time::{Duration, Instant},
 };
+
+pub(crate) static SESSIONS: LazyLock<Mutex<BackgroundSessionManager>> =
+    LazyLock::new(|| Mutex::new(BackgroundSessionManager::new()));
+
+// 静态管理器不会自动析构，正常退出时显式释放所有会话。
+pub(crate) fn shutdown() {
+    if let Some(manager) = LazyLock::get(&SESSIONS) {
+        manager.lock().unwrap().sessions.clear();
+    }
+}
 
 #[derive(Default)]
 pub struct BackgroundSessionManager {
@@ -45,10 +56,11 @@ impl BackgroundSessionManager {
         Self::default()
     }
 
-    /// 在当前目录启动独立的 /bin/sh，立即返回管理器内唯一的会话 ID。
-    pub fn start(&mut self, command: &str) -> io::Result<u64> {
+    /// 在工作区根目录启动独立的 /bin/sh，立即返回管理器内唯一的会话 ID。
+    pub fn start(&mut self, root: &Path, command: &str) -> io::Result<u64> {
         let mut child = Command::new("/bin/sh")
             .args(["-c", command])
+            .current_dir(root)
             .env_remove("OPENAI_API_KEY")
             .env_remove("OPENAI_BASE_URL")
             .process_group(0)
@@ -195,8 +207,11 @@ mod tests {
     #[test]
     fn interactive_sessions_are_independent() -> io::Result<()> {
         let mut manager = BackgroundSessionManager::new();
-        let a = manager.start("while read -r line; do echo \"$line\"; echo err >&2; done")?;
-        let b = manager.start("cat")?;
+        let a = manager.start(
+            Path::new("."),
+            "while read -r line; do echo \"$line\"; echo err >&2; done",
+        )?;
+        let b = manager.start(Path::new("."), "cat")?;
         assert_ne!(a, b);
         assert_eq!(
             manager.write_stdin(a, "你好\n")?,
@@ -214,7 +229,7 @@ mod tests {
     #[test]
     fn poll_collects_delayed_output_until_exit() -> io::Result<()> {
         let mut manager = BackgroundSessionManager::new();
-        let id = manager.start("sleep 0.1; printf abc; printf xyz >&2")?;
+        let id = manager.start(Path::new("."), "sleep 0.1; printf abc; printf xyz >&2")?;
         let deadline = Instant::now() + Duration::from_secs(3);
         let mut result = Output::default();
         loop {
@@ -237,7 +252,10 @@ mod tests {
     #[test]
     fn drains_both_pipes_before_polling() -> io::Result<()> {
         let mut manager = BackgroundSessionManager::new();
-        let id = manager.start("head -c 200000 /dev/zero >&2; printf ready; read -r line")?;
+        let id = manager.start(
+            Path::new("."),
+            "head -c 200000 /dev/zero >&2; printf ready; read -r line",
+        )?;
         let deadline = Instant::now() + Duration::from_secs(3);
         let mut count = 0;
         let mut stdout = String::new();

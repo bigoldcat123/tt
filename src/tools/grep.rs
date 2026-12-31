@@ -6,7 +6,7 @@ use regex_lite::Regex;
 pub(super) const TOOL: Tool = Tool {
     name: "grep",
     description: "Search UTF-8 files up to 2 MiB with regex. Same exclusions as glob.",
-    fields: &[("pattern", "Regular expression")],
+    fields: &[("pattern", "string", "Regular expression")],
     requires_approval: false,
     run,
 };

@@ -1,5 +1,6 @@
 use super::{Call, LIMIT, Tool};
-use anyhow::{Result, ensure};
+use crate::background::SESSIONS;
+use anyhow::{Context, Result, ensure};
 use std::{
     io::{self, Read},
     os::{fd::AsRawFd, unix::process::CommandExt},
@@ -12,15 +13,22 @@ use std::{
 
 pub(super) const TOOL: Tool = Tool {
     name: "shell",
-    description: "Run a non-interactive POSIX command in a fresh /bin/sh from the workspace root. Timeout 60s. Returns exit status, stdout and stderr.",
+    description: "Run a POSIX command in a fresh /bin/sh from the workspace root. Foreground commands time out after 60s and return exit status, stdout and stderr. Background commands return a session ID immediately.",
     fields: &[
         (
             "command",
+            "string",
             "Pass the command directly to sh -c. Use relative paths.",
         ),
         (
             "description",
+            "string",
             "Briefly describe what the command does in one line in the user's language. Shown directly to the user.",
+        ),
+        (
+            "background",
+            "boolean",
+            "Use true to start in the background and return only the session ID. Use false to wait for the command to finish and return its result.",
         ),
     ],
     requires_approval: true,
@@ -28,12 +36,16 @@ pub(super) const TOOL: Tool = Tool {
 };
 
 fn run(call: &Call<'_>) -> Result<String> {
-    run_command(
-        call.root,
-        call.field("command")?,
-        call.stop,
-        Duration::from_secs(60),
-    )
+    let command = call.field("command")?;
+    let background = call.args["background"]
+        .as_bool()
+        .context("必须提供布尔参数 background")?;
+    if background {
+        let mut sessions = SESSIONS.lock().unwrap();
+        ensure!(!call.stop.load(Ordering::Relaxed), "已取消");
+        return Ok(sessions.start(call.root, command)?.to_string());
+    }
+    run_command(call.root, command, call.stop, Duration::from_secs(60))
 }
 
 struct Capture {
@@ -148,6 +160,48 @@ fn run_command(root: &Path, command: &str, stop: &AtomicBool, timeout: Duration)
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn background_is_required_and_must_be_boolean() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut args = serde_json::json!({"command": "printf ok", "description": "测试"});
+        let execute = |args: &serde_json::Value| {
+            crate::tools::execute(tmp.path(), "shell", args, &false.into(), None)
+        };
+        let expected = "exit status: 0\nstdout:\nok\nstderr:\n";
+        assert!(execute(&args).is_err());
+        args["background"] = false.into();
+        assert_eq!(execute(&args)?, expected);
+        args["background"] = "true".into();
+        assert!(execute(&args).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn background_returns_a_live_session_in_the_workspace() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        fs::write(tmp.path().join("marker"), "ready")?;
+        let args = serde_json::json!({
+            "command": "read -r line && cat marker",
+            "description": "测试后台会话",
+            "background": true
+        });
+        let id = crate::tools::execute(tmp.path(), "shell", &args, &false.into(), None)?.parse()?;
+        let mut sessions = SESSIONS.lock().unwrap();
+        let mut output = sessions.write_stdin(id, "go\n")?.stdout;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            assert!(Instant::now() < deadline);
+            match sessions.write_stdin(id, "") {
+                Ok(out) => output += &out.stdout,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+                Err(e) => return Err(e.into()),
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(output, "ready");
+        Ok(())
+    }
 
     #[test]
     fn shell_runs_in_workspace_and_drains_both_pipes() -> Result<()> {

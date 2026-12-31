@@ -16,15 +16,18 @@ use std::{
 };
 
 const LIMIT: usize = 16 * 1024;
-const PATH_FIELD: (&str, &str) = (
+type Field = (&'static str, &'static str, &'static str);
+
+const PATH_FIELD: Field = (
     "path",
+    "string",
     "Absolute path or path relative to the workspace root",
 );
 
 struct Tool {
     name: &'static str,
     description: &'static str,
-    fields: &'static [(&'static str, &'static str)],
+    fields: &'static [Field],
     requires_approval: bool,
     run: fn(&Call<'_>) -> Result<String>,
 }
@@ -63,9 +66,14 @@ impl Tool {
         let properties: serde_json::Map<_, _> = self
             .fields
             .iter()
-            .map(|(k, v)| (k.to_string(), json!({"type":"string","description":v})))
+            .map(|(name, kind, description)| {
+                (
+                    name.to_string(),
+                    json!({"type":kind,"description":description}),
+                )
+            })
             .collect();
-        let required: Vec<_> = self.fields.iter().map(|(k, _)| k).collect();
+        let required: Vec<_> = self.fields.iter().map(|(name, _, _)| name).collect();
         json!({
             "type": "function",
             "name": self.name,

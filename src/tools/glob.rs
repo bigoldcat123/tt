@@ -5,7 +5,7 @@ use glob::{MatchOptions, Pattern};
 pub(super) const TOOL: Tool = Tool {
     name: "glob",
     description: "Find files by path pattern. Skips .tt, .git, target and node_modules.",
-    fields: &[("pattern", "Glob e.g. **/*.rs")],
+    fields: &[("pattern", "string", "Glob e.g. **/*.rs")],
     requires_approval: false,
     run,
 };

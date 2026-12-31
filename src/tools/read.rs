@@ -7,7 +7,11 @@ pub(super) const TOOL: Tool = Tool {
     description: "Read UTF-8 file from a 1-based line number, up to 16 KiB.",
     fields: &[
         PATH_FIELD,
-        ("line", "Starting line as decimal string, normally 1"),
+        (
+            "line",
+            "string",
+            "Starting line as decimal string, normally 1",
+        ),
     ],
     requires_approval: false,
     run,

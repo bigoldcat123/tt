@@ -22,8 +22,10 @@ use cli::{Cli, Command};
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    match cli.command.unwrap_or(Command::Chat) {
+    let result = match cli.command.unwrap_or(Command::Chat) {
         Command::Chat => commands::chat::run(cli.directory),
         Command::Exec { prompt, effort } => commands::exec::run(cli.directory, prompt, effort),
-    }
+    };
+    background::shutdown();
+    result
 }

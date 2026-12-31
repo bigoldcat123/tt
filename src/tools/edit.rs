@@ -6,8 +6,8 @@ pub(super) const TOOL: Tool = Tool {
     description: "Replace exactly one occurrence in a UTF-8 file.",
     fields: &[
         PATH_FIELD,
-        ("old", "Unique literal text"),
-        ("new", "Replacement"),
+        ("old", "string", "Unique literal text"),
+        ("new", "string", "Replacement"),
     ],
     requires_approval: true,
     run,

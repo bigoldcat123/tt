@@ -6,7 +6,7 @@ use std::{sync::atomic::Ordering, time::Duration};
 pub(super) const TOOL: Tool = Tool {
     name: "web_fetch",
     description: "Fetch a URL via HTTP GET, no redirects, up to 16 KiB.",
-    fields: &[("url", "Full HTTP or HTTPS URL")],
+    fields: &[("url", "string", "Full HTTP or HTTPS URL")],
     requires_approval: true,
     run,
 };
