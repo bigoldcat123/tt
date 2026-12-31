@@ -13,7 +13,7 @@ use std::{
 
 pub(super) const TOOL: Tool = Tool {
     name: "shell",
-    description: "Run a POSIX command in a fresh /bin/sh from the workspace root. Foreground commands time out after 60s and return exit status, stdout and stderr. Background commands return a session ID immediately.",
+    description: "Run a POSIX command in a fresh /bin/sh from the workspace root. Foreground commands time out after 60s and return exit status, stdout and stderr. Background commands return a session ID immediately for use with write_stdin. Run readiness checks in a separate foreground call.",
     fields: &[
         (
             "command",
@@ -28,7 +28,7 @@ pub(super) const TOOL: Tool = Tool {
         (
             "background",
             "boolean",
-            "Use true to start in the background and return only the session ID. Use false to wait for the command to finish and return its result.",
+            "Always set true for servers, watchers, long-running commands, and background tasks. Run the command directly without nohup, disown, setsid, or a trailing &. Set false to wait for a foreground command to finish and return its result.",
         ),
     ],
     requires_approval: true,
