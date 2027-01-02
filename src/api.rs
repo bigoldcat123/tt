@@ -4,10 +4,11 @@ use curl::easy::{Easy, List};
 use serde_json::{Value, json};
 use std::io::Read;
 use std::{
+    cell::Cell,
     env,
     sync::Arc,
     sync::atomic::{AtomicBool, Ordering},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
@@ -147,7 +148,6 @@ impl Config {
         let mut http = Easy::new();
         http.url(&self.url)?;
         http.connect_timeout(Duration::from_secs(15))?;
-        http.timeout(Duration::from_secs(240))?;
         http.progress(true)?;
         let mut headers = List::new();
         headers.append("Content-Type: application/json")?;
@@ -160,12 +160,18 @@ impl Config {
         http.post_field_size(length)?;
         let mut stream = Stream::default();
         let mut failure = None;
+        let idle = ReceiveTimeout::new(Instant::now());
         let result = {
             let mut transfer = http.transfer();
             transfer
                 .read_function(|buf| payload.read(buf).map_err(|_| curl::easy::ReadError::Abort))?;
-            transfer.progress_function(|_, _, _, _| !stop.load(Ordering::Relaxed))?;
+            transfer.progress_function(|_, _, _, _| {
+                !stop.load(Ordering::Relaxed) && !idle.expired(Instant::now())
+            })?;
             transfer.write_function(|bytes| {
+                if !bytes.is_empty() && !idle.received(Instant::now()) {
+                    return Ok(0);
+                }
                 if let Err(e) = stream.feed(bytes, delta) {
                     failure = Some(e);
                     return Ok(0);
@@ -178,12 +184,48 @@ impl Config {
         if let Some(e) = failure {
             return Err(e);
         }
+        // 回调中止会返回取消或写入错误，统一转为 CURLE_OPERATION_TIMEDOUT 以便重试。
+        let result = if idle.timed_out.get() {
+            Err(curl::Error::new(28))
+        } else {
+            result
+        };
         // 已收到 response.completed 时，连接迟迟未关闭也无需重新生成。
         if !matches!(&result, Err(e) if e.is_operation_timedout() && stream.output.is_some()) {
             result.context("请求 Responses API 失败")?;
         }
         let code = http.response_code()?;
         Ok((code, stream))
+    }
+}
+
+struct ReceiveTimeout {
+    last_received: Cell<Instant>,
+    timed_out: Cell<bool>,
+}
+
+impl ReceiveTimeout {
+    fn new(now: Instant) -> Self {
+        Self {
+            last_received: Cell::new(now),
+            timed_out: Cell::new(false),
+        }
+    }
+
+    fn expired(&self, now: Instant) -> bool {
+        if now.duration_since(self.last_received.get()) >= Duration::from_secs(5) {
+            self.timed_out.set(true);
+        }
+        self.timed_out.get()
+    }
+
+    fn received(&self, now: Instant) -> bool {
+        // 数据可能在超时后、下一次进度回调前到达。
+        if self.expired(now) {
+            return false;
+        }
+        self.last_received.set(now);
+        true
     }
 }
 
@@ -426,6 +468,24 @@ fn output(response: &mut Value) -> Result<Vec<Value>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn receive_timeout_restarts_on_each_chunk() {
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let idle = ReceiveTimeout::new(start);
+        assert!(!idle.expired(at(239)));
+        assert!(idle.expired(at(240)));
+
+        let idle = ReceiveTimeout::new(start);
+        assert!(idle.received(at(200)));
+        assert!(!idle.expired(at(300)));
+        assert!(idle.received(at(400)));
+        assert!(!idle.expired(at(639)));
+        assert!(!idle.received(at(640)));
+        assert!(idle.timed_out.get());
+    }
+
     #[test]
     fn retry_timeout_then_success() -> Result<()> {
         let mut calls = 0;
