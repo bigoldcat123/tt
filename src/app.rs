@@ -161,7 +161,7 @@ impl App {
                 Event::Reasoning(s) => Update::Reasoning(s),
                 Event::Approval(preview, respond) => Update::Approval(preview, respond),
                 Event::Record(kind, text) => {
-                    if kind == Kind::Assistant {
+                    if matches!(kind, Kind::Assistant | Kind::Notice) {
                         self.partial.clear();
                     }
                     let elapsed =

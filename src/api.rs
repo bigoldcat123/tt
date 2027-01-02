@@ -98,12 +98,15 @@ impl Config {
         if !self.summary_unsupported.load(Ordering::Relaxed) {
             options["reasoning"]["summary"] = json!("auto");
         }
-        let mut emitted = false;
+        let mut retries = 0;
         loop {
-            ensure!(!stop.load(Ordering::Relaxed), "已取消");
-            let (code, mut stream) = self.post(input, &options, stop, &mut |part| {
-                emitted = true;
-                delta(part);
+            let mut emitted = false;
+            let (code, mut stream) = post_with_retry(stop, &mut retries, &mut delta, |delta| {
+                emitted = false;
+                self.post(input, &options, stop, &mut |part| {
+                    emitted = true;
+                    delta(part);
+                })
             })?;
             if (200..300).contains(&code) {
                 return stream.finish(&mut delta);
@@ -175,9 +178,43 @@ impl Config {
         if let Some(e) = failure {
             return Err(e);
         }
-        result.context("请求 Responses API 失败")?;
+        // 已收到 response.completed 时，连接迟迟未关闭也无需重新生成。
+        if !matches!(&result, Err(e) if e.is_operation_timedout() && stream.output.is_some()) {
+            result.context("请求 Responses API 失败")?;
+        }
         let code = http.response_code()?;
         Ok((code, stream))
+    }
+}
+
+fn post_with_retry<F: FnMut(Delta<'_>)>(
+    stop: &AtomicBool,
+    retries: &mut usize,
+    delta: &mut F,
+    mut post: impl FnMut(&mut F) -> Result<(u32, Stream)>,
+) -> Result<(u32, Stream)> {
+    const MAX_RETRIES: usize = 5;
+    loop {
+        ensure!(!stop.load(Ordering::Relaxed), "已取消");
+        let result = post(delta);
+        let timed_out = match &result {
+            Ok((code, _)) => matches!(code, 408 | 504),
+            Err(err) => err
+                .downcast_ref::<curl::Error>()
+                .is_some_and(curl::Error::is_operation_timedout),
+        };
+        if !timed_out || *retries >= MAX_RETRIES {
+            return result;
+        }
+        *retries += 1;
+        delta(Delta::Retry(format!(
+            "Responses API 超时，1 秒后重试（{retries}/{MAX_RETRIES}）"
+        )));
+        // 等待期间仍允许用户中断任务。
+        for _ in 0..20 {
+            ensure!(!stop.load(Ordering::Relaxed), "已取消");
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 }
 
@@ -226,6 +263,7 @@ fn response_usage(value: &Value) -> Option<Usage> {
 }
 
 pub enum Delta<'a> {
+    Retry(String),
     Usage(Usage),
     Answer(&'a str),
     Summary(&'a str),
@@ -388,6 +426,77 @@ fn output(response: &mut Value) -> Result<Vec<Value>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn retry_timeout_then_success() -> Result<()> {
+        let mut calls = 0;
+        let mut notices = Vec::new();
+        let start = std::time::Instant::now();
+        let (code, _) = post_with_retry(
+            &false.into(),
+            &mut 0,
+            &mut |part| {
+                if let Delta::Retry(text) = part {
+                    notices.push(text);
+                }
+            },
+            |_| {
+                calls += 1;
+                if calls == 1 {
+                    // CURLE_OPERATION_TIMEDOUT
+                    return Err(curl::Error::new(28)).context("请求 Responses API 失败");
+                }
+                Ok((200, Stream::default()))
+            },
+        )?;
+        assert_eq!((calls, code), (2, 200));
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].contains("1/5"));
+        assert!(start.elapsed() >= Duration::from_secs(1));
+        Ok(())
+    }
+
+    #[test]
+    fn retry_limit_preserves_last_timeout() -> Result<()> {
+        let mut calls = 0;
+        let mut notices = 0;
+        let (code, _) = post_with_retry(
+            &false.into(),
+            &mut 0,
+            &mut |part| {
+                assert!(matches!(part, Delta::Retry(_)));
+                notices += 1;
+            },
+            |_| {
+                calls += 1;
+                Ok((if calls == 1 { 408 } else { 504 }, Stream::default()))
+            },
+        )?;
+        assert_eq!((calls, notices, code), (6, 5, 504));
+        Ok(())
+    }
+
+    #[test]
+    fn retry_respects_cancellation_and_ignores_other_errors() -> Result<()> {
+        let stop = AtomicBool::new(false);
+        let (code, _) = post_with_retry(&stop, &mut 0, &mut |_| panic!(), |_| {
+            Ok((503, Stream::default()))
+        })?;
+        assert_eq!(code, 503);
+        let mut calls = 0;
+        let result = post_with_retry(
+            &stop,
+            &mut 0,
+            &mut |_| stop.store(true, Ordering::Relaxed),
+            |_| {
+                calls += 1;
+                Ok((504, Stream::default()))
+            },
+        );
+        assert_eq!(result.err().unwrap().to_string(), "已取消");
+        assert_eq!(calls, 1);
+        Ok(())
+    }
+
     #[test]
     fn summary_rejection_is_specific() {
         assert!(rejects_summary(400, "Unknown parameter: reasoning.summary"));

@@ -170,6 +170,11 @@ impl Agent {
                 config.request(&mut history.input, &instructions, &tools, &self.stop, |s| {
                     if matches!(s, Delta::Usage(_)) || !self.stop.load(Ordering::Relaxed) {
                         let event = match s {
+                            Delta::Retry(notice) => {
+                                reasoning.clear();
+                                streamed_summary.clear();
+                                Event::Record(Kind::Notice, notice)
+                            }
                             Delta::Usage(usage) => Event::Usage(usage),
                             Delta::Answer(text) => Event::Text(text.into()),
                             Delta::Reasoning(text) => {

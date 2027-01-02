@@ -115,7 +115,7 @@ impl Tui {
                 }
                 Update::Text => self.status = "生成中".into(),
                 Update::Recorded(entry) => {
-                    if matches!(entry.kind, Kind::Summary | Kind::Reasoning) {
+                    if matches!(entry.kind, Kind::Summary | Kind::Reasoning | Kind::Notice) {
                         self.summary.clear();
                         self.reasoning.clear();
                     }
